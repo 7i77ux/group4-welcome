@@ -30,6 +30,13 @@ summary() {
     acc mother
     acc aptusr
     p "sudoers lines for them" "$(grep -rlE 'mother|aptusr' /etc/sudoers /etc/sudoers.d/ 2>/dev/null | tr '\n' ' ')"
+    p "members of the group sudo" "$(getent group sudo | cut -d: -f4)"
+    x=$(awk -F: '$3==0 && $1!="root" {print $1}' /etc/passwd | tr '\n' ' ')
+    p "other accounts with UID 0" "${x:-none}"
+    x=$(awk -F: '$3>0 && $3<1000 && $7 ~ /(ba|da|z)?sh$/ {print $1"("$3")"}' /etc/passwd | tr '\n' ' ')
+    p "system accounts with a shell" "${x:-none}"
+    x=$(journalctl --since 2026-11-01 --no-pager 2>/dev/null | grep -oE 'new user: name=[^,]+' | cut -d= -f2 | sort -u | tr '\n' ' ')
+    p "accounts created since 11-01" "${x:-none}"
     echo "-- persistence (/etc/crontab)"
     p "lines of ice" "$(grep -c '/usr/local/bin/ice' /etc/crontab)"
     p "lines of /usr/bin/renicer" "$(grep -c '/usr/bin/renicer' /etc/crontab)"
@@ -37,6 +44,10 @@ summary() {
     o=$(grep -vE '^[[:space:]]*(#|$)|^(SHELL|PATH)=|run-parts|/usr/local/bin/ice|/usr/bin/renicer|/usr/bin/resizer' /etc/crontab)
     p "other lines (unknown)" "${o:-none}"
     p "personal crontabs" "$(ls /var/spool/cron/crontabs/ 2>/dev/null | tr '\n' ' ')"
+    x=$(find /etc/cron.d /etc/cron.hourly /etc/cron.daily -type f -newermt '-30 days' 2>/dev/null | tr '\n' ' ')
+    p "cron files changed (30 days)" "${x:-none}"
+    x=$(find /etc/systemd/system -type f -newermt '-30 days' 2>/dev/null | tr '\n' ' ')
+    p "systemd units added (30 days)" "${x:-none}"
     echo "-- files"
     for f in /usr/local/bin/ice.py /usr/local/bin/ice2.py /usr/bin/renicer /usr/bin/resizer; do
         if [ -e "$f" ]; then
@@ -45,6 +56,8 @@ summary() {
             p "$f" "absent"
         fi
     done
+    x=$(find /usr/bin /usr/sbin /usr/local/bin /usr/local/sbin -type f -newermt 2026-10-23 -print0 2>/dev/null | xargs -0 -r dpkg -S 2>&1 >/dev/null | sed -n 's/.*matching pattern //p' | tr '\n' ' ')
+    p "programs not from a package" "${x:-none} (since 2026-10-23)"
     p "/tmp files of ice" "$(cd /tmp && ls -d .isice .isice2 poiuytre poiuytree .test 22_cfg .superfun next.py ice.py 2>/dev/null | tr '\n' ' ')"
     echo "-- SSH"
     p "/etc/ssh/sshd_config" "$(stat -c '%s bytes, %y' /etc/ssh/sshd_config | cut -d. -f1)"
@@ -55,7 +68,9 @@ summary() {
     else
         p "keys of root" "none"
     fi
-    p "other authorized_keys" "$(find /home -name authorized_keys 2>/dev/null | tr '\n' ' ')"
+    x=$(find /home /var/www -name 'authorized_keys*' 2>/dev/null | tr '\n' ' ')
+    p "other authorized_keys" "${x:-none}"
+    p "listening TCP ports" "$(ss -Htlnp | awk '{n=$4; sub(/.*:/,"",n); split($6,a,"\""); print n"/"a[2]}' | sort -t/ -k1,1n -u | tr '\n' ' ')"
     echo "-- activity"
     p "copies of ice running" "$(pgrep -fc '^python3 /usr/local/bin/ice') (started: $(for i in $(pgrep -f '^python3 /usr/local/bin/ice'); do ps -o lstart= -p "$i" | awk '{print $3"/"$2" "$4}'; done | sort | uniq -c | tr -s ' ' | tr '\n' ';'))"
     p "expect processes (poiuytre)" "$(pgrep -c 'poiuytre') (zombies are finished attempts)"
