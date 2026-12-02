@@ -1,0 +1,100 @@
+#!/bin/sh
+# Read-only: evidence and state of the incident found on 2026-12-02 (ice, account mother, backdoor account
+# 'aptusr', attacker key in /root/.ssh/authorized_keys, scripts /usr/bin/renicer and /usr/bin/resizer started
+# by /etc/crontab, empty /etc/ssh/sshd_config) on this VM.
+# It only writes copies into /root/evidence-<date>_<time>-<host>/ (mode 700, root only) and prints a summary.
+# It never prints a password or a password hash: the expect scripts and ice are copied, not shown.
+# Run it on welcome and on ns1, before and after fixes/contain.sh:
+#   curl -sSO https://raw.githubusercontent.com/7i77ux/group4-welcome/main/checks/incident.sh && sudo sh incident.sh
+# Only the summary, without copying anything:  sudo sh incident.sh --summary
+# Manual steps: DOCUMENTATION.md 10.31.
+set -u
+[ "$(id -u)" = 0 ] || { echo "Run it with sudo: sudo sh $0"; exit 1; }
+H=$(hostname)
+
+summary() {
+    p() { printf '   %-30s %s\n' "$1" "$2"; }
+    acc() {
+        if getent passwd "$1" >/dev/null; then
+            g=$(id -nG "$1" | tr ' ' ',')
+            s=$(passwd -S "$1" 2>/dev/null | awk '{print $2}')
+            e=$(chage -l "$1" 2>/dev/null | awk -F': ' '/Account expires/ {print $2}')
+            case "$s" in L) s="L (locked)";; P) s="P (usable)";; esac
+            p "$1" "groups $g; password $s; expires $e"
+        else
+            p "$1" "absent"
+        fi
+    }
+    echo "== Summary of $H ($(date '+%F %T')), up since $(uptime -s)"
+    echo "-- accounts"
+    acc mother
+    acc aptusr
+    p "sudoers lines for them" "$(grep -rlE 'mother|aptusr' /etc/sudoers /etc/sudoers.d/ 2>/dev/null | tr '\n' ' ')"
+    echo "-- persistence (/etc/crontab)"
+    p "lines of ice" "$(grep -c '/usr/local/bin/ice' /etc/crontab)"
+    p "lines of /usr/bin/renicer" "$(grep -c '/usr/bin/renicer' /etc/crontab)"
+    p "lines of /usr/bin/resizer" "$(grep -c '/usr/bin/resizer' /etc/crontab)"
+    o=$(grep -vE '^[[:space:]]*(#|$)|^(SHELL|PATH)=|run-parts|/usr/local/bin/ice|/usr/bin/renicer|/usr/bin/resizer' /etc/crontab)
+    p "other lines (unknown)" "${o:-none}"
+    p "personal crontabs" "$(ls /var/spool/cron/crontabs/ 2>/dev/null | tr '\n' ' ')"
+    echo "-- files"
+    for f in /usr/local/bin/ice.py /usr/local/bin/ice2.py /usr/bin/renicer /usr/bin/resizer; do
+        if [ -e "$f" ]; then
+            p "$f" "$(stat -c '%s bytes, %y' "$f" | cut -d. -f1), sha256 $(sha256sum "$f" | cut -c1-16)..."
+        else
+            p "$f" "absent"
+        fi
+    done
+    p "/tmp files of ice" "$(cd /tmp && ls -d .isice .isice2 poiuytre poiuytree .test 22_cfg .superfun next.py ice.py 2>/dev/null | tr '\n' ' ')"
+    echo "-- SSH"
+    p "/etc/ssh/sshd_config" "$(stat -c '%s bytes, %y' /etc/ssh/sshd_config | cut -d. -f1)"
+    p "drop-ins in sshd_config.d" "$(ls /etc/ssh/sshd_config.d/ 2>/dev/null | tr '\n' ' ')"
+    p "effective settings" "$(sshd -T 2>/dev/null | grep -E '^(port|permitrootlogin|passwordauthentication|usepam|denyusers) ' | tr '\n' ';')"
+    if [ -s /root/.ssh/authorized_keys ]; then
+        p "keys of root" "$(grep -c . /root/.ssh/authorized_keys), comments: $(awk '{print $NF}' /root/.ssh/authorized_keys | tr '\n' ' ')"
+    else
+        p "keys of root" "none"
+    fi
+    p "other authorized_keys" "$(find /home -name authorized_keys 2>/dev/null | tr '\n' ' ')"
+    echo "-- activity"
+    p "copies of ice running" "$(pgrep -fc '^python3 /usr/local/bin/ice') (started: $(for i in $(pgrep -f '^python3 /usr/local/bin/ice'); do ps -o lstart= -p "$i" | awk '{print $3"/"$2" "$4}'; done | sort | uniq -c | tr -s ' ' | tr '\n' ';'))"
+    p "expect processes (poiuytre)" "$(pgrep -c 'poiuytre') (zombies are finished attempts)"
+    p "mother: SSH logins today" "$(journalctl -u ssh --since today --no-pager | grep -c 'Accepted password for mother'), from: $(journalctl -u ssh --since today --no-pager | grep 'Accepted password for mother' | grep -oE 'from [0-9.]+' | sort | uniq -c | tr -s ' ' | tr '\n' ';')"
+    p "mother: refused today" "$(journalctl -u ssh --since today --no-pager | grep -cE 'mother.*(not allowed|expired|Failed password)')"
+    p "logins as aptusr or root" "$(journalctl -u ssh --no-pager | grep -cE 'Accepted [a-z-]+ for (aptusr|root) ') (all the journal)"
+    p "backdoor commands (sudo)" "$(journalctl _COMM=sudo -o short-iso --no-pager | grep -E 'aptusr|22_cfg|authorized_keys' | sed -n '1p;$p' | cut -c1-19 | tr '\n' ' ') (first and last)"
+}
+
+if [ "${1:-}" = --summary ]; then
+    summary
+    exit 0
+fi
+
+D=/root/evidence-$(date +%F_%H%M)-$H
+umask 077
+mkdir -p "$D/tmp" && chmod 700 "$D" || exit 1
+echo "== Evidence of $H in $D (root only)"
+for f in /etc/crontab /etc/ssh/sshd_config /usr/bin/renicer /usr/bin/resizer /usr/local/bin/ice.py /usr/local/bin/ice2.py; do
+    [ -e "$f" ] && cp -a "$f" "$D/$(echo "${f#/}" | tr / _)"
+done
+[ -d /etc/ssh/sshd_config.d ] && cp -a /etc/ssh/sshd_config.d "$D/etc_ssh_sshd_config.d"
+[ -d /root/.ssh ] && cp -a /root/.ssh "$D/root_.ssh"
+for f in .isice .isice2 poiuytre poiuytree ice.py ice2.py next.py 22_cfg .superfun .test; do
+    [ -e "/tmp/$f" ] && cp -a "/tmp/$f" "$D/tmp/"
+done
+ls -la --time-style=full-iso /tmp > "$D/tmp-listing.txt"
+ls -la --time-style=full-iso /etc/cron.d /var/spool/cron/crontabs /root/.ssh > "$D/cron-and-ssh-listing.txt" 2>&1
+{ getent passwd mother aptusr; id mother; id aptusr; grep -E '^(mother|aptusr):' /etc/shadow | cut -d: -f1,3-; } > "$D/accounts.txt" 2>&1
+grep -rnE 'mother|aptusr' /etc/sudoers /etc/sudoers.d/ > "$D/sudoers-lines.txt" 2>&1
+ps -eo pid,ppid,user,lstart,etime,args --forest > "$D/processes.txt"
+ss -tunap > "$D/sockets.txt"
+uptime -s > "$D/uptime.txt"
+journalctl _COMM=sudo -o short-iso --no-pager > "$D/sudo-all.txt"
+journalctl -u ssh -o short-iso --no-pager > "$D/ssh-all.txt"
+echo "   saving the whole journal (can take a minute)..."
+journalctl -o short-iso --no-pager | gzip > "$D/journal-all.txt.gz"
+summary > "$D/summary.txt"
+(cd "$D" && find . -type f ! -name SHA256SUMS -print0 | xargs -0 sha256sum > SHA256SUMS)
+echo "   $(grep -c . "$D/SHA256SUMS") files, fingerprints in $D/SHA256SUMS"
+echo
+cat "$D/summary.txt"
