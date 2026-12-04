@@ -3,8 +3,8 @@
 # Identity, resources, network, accounts; packages installed or removed (apt history), sudo commands with user
 # and time, configuration files changed, services, ports, SSH; Wazuh if installed; signs of ice and the backdoor.
 # Passwords are masked; nothing is changed. Only on the SIEM (LAN address and a Wazuh install log or /srv/wazuh-data) it asks
-# at the end whether to start fixes/siem.sh (install or repair Wazuh); on every VM it then asks whether to remove the
-# downloaded scripts with fixes/cleanup_repo.sh. Nothing happens without 'y' (or 'a'). The report is also saved on the Desktop of the user who ran sudo
+# at the end whether to start fixes/siem.sh, but only if Wazuh is not complete; on every VM it then lists the scripts
+# we downloaded (this one included) and asks once whether to delete them. Nothing happens without 'y' (or 'a'). The report is also saved on the Desktop of the user who ran sudo
 # (state-<date>_<time>-<host>.txt, readable only by that user), to open with a double click.
 # Run it as root:
 #   cd /root && curl -sSO https://raw.githubusercontent.com/7i77ux/group4-welcome/main/checks/state.sh && sha256sum state.sh && sh state.sh
@@ -143,27 +143,45 @@ chown "$U:" "$OUT" 2>/dev/null
 echo
 echo "== Saved on the Desktop of $U: $OUT (double click to open it)"
 
-# only on the SIEM: offer the installer, never without asking
+# only on the SIEM, and only if Wazuh is not complete: offer the installer, never without asking
 if ip -4 -o addr show | grep -q ' 10\.4\.1\.' && { mountpoint -q /srv/wazuh-data 2>/dev/null || [ -f /var/log/wazuh-install.log ]; }; then
+    ok=yes
+    for s in wazuh-indexer wazuh-manager wazuh-dashboard filebeat; do [ "$(systemctl is-active "$s" 2>/dev/null)" = active ] || ok=no; done
     echo
-    printf 'This is the SIEM. Install or repair Wazuh now with fixes/siem.sh? y = step by step, a = automatic (you can leave), N = no: '
-    read -r a
-    MODE=none
-    case "$a" in
-        y|Y) MODE="" ;;
-        a|A) MODE=--yes ;;
-    esac
-    if [ "$MODE" != none ]; then
-        curl -sSf -o /tmp/siem.sh https://raw.githubusercontent.com/7i77ux/group4-welcome/main/fixes/siem.sh \
-            && echo "   fixes/siem.sh downloaded, sha256 $(sha256sum /tmp/siem.sh | cut -c1-16)..." && sh /tmp/siem.sh $MODE
+    if [ "$ok" = yes ]; then
+        echo "This is the SIEM: Wazuh is installed and running, nothing to repair."
+    else
+        printf 'This is the SIEM and Wazuh is not complete. Install or repair it now with fixes/siem.sh? y = step by step, a = automatic (you can leave), N = no: '
+        read -r a
+        MODE=none
+        case "$a" in
+            y|Y) MODE="" ;;
+            a|A) MODE=--yes ;;
+        esac
+        if [ "$MODE" != none ]; then
+            curl -sSf -o /tmp/siem.sh https://raw.githubusercontent.com/7i77ux/group4-welcome/main/fixes/siem.sh \
+                && echo "   fixes/siem.sh downloaded, sha256 $(sha256sum /tmp/siem.sh | cut -c1-16)..." && sh /tmp/siem.sh $MODE
+        fi
     fi
 fi
 
-# on every VM: offer to remove the scripts we downloaded (this one included), never without asking
+# on every VM: delete the scripts we downloaded (this one included); evidence, backups, reports and the Wazuh
+# password files are never touched
+DL=$(find /tmp /root /home -maxdepth 3 -type f \( -name incident.sh -o -name state.sh -o -name siem.sh \
+        -o -name cleanup_repo.sh -o -name index.md -o -name join.md -o -name wazuh-install.sh \) \
+        ! -path '/root/evidence*' ! -path '/root/fixes-backup-*' ! -path '/root/wazuh-install/*' \
+        ! -path '*/group4-welcome/*' 2>/dev/null)
 echo
-printf 'Remove the scripts downloaded on this VM (incident.sh, state.sh, siem.sh...) with fixes/cleanup_repo.sh? It asks before every step; evidence, backups and /root/wazuh-install are kept. [y/N] '
-read -r a
-if [ "$a" = y ] || [ "$a" = Y ]; then
-    curl -sSf -o /tmp/cleanup_repo.sh https://raw.githubusercontent.com/7i77ux/group4-welcome/main/fixes/cleanup_repo.sh \
-        && echo "   fixes/cleanup_repo.sh downloaded, sha256 $(sha256sum /tmp/cleanup_repo.sh | cut -c1-16)..." && sh /tmp/cleanup_repo.sh
+if [ -z "$DL" ]; then
+    echo "No downloaded script left on this VM."
+else
+    echo "Scripts downloaded on this VM (copies: they can be downloaded again at any time):"
+    echo "$DL" | while read -r f; do echo "   $f"; done
+    printf 'Delete these %s files now? Evidence, backups, the reports on the Desktop and /root/wazuh-install are kept. [y/N] ' "$(echo "$DL" | wc -l)"
+    read -r a
+    if [ "$a" = y ] || [ "$a" = Y ]; then
+        echo "$DL" | while read -r f; do [ -n "$f" ] && rm -f -- "$f"; done
+        left=$(echo "$DL" | while read -r f; do [ -e "$f" ] && echo "$f"; done)
+        [ -z "$left" ] && echo "   done: deleted" || echo "   ERROR: still there: $left"
+    fi
 fi
