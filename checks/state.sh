@@ -145,10 +145,13 @@ echo "== Saved on the Desktop of $U: $OUT (double click to open it)"
 # only on the SIEM: offer the installer, never without asking
 if ip -4 -o addr show | grep -q ' 10\.4\.1\.' && { mountpoint -q /srv/wazuh-data 2>/dev/null || [ -f /var/log/wazuh-install.log ]; }; then
     echo
-    printf 'This is the SIEM. Install or repair Wazuh now with fixes/siem.sh (it asks before every step)? [y/N] '
+    printf 'This is the SIEM. Install or repair Wazuh now with fixes/siem.sh? y = step by step, a = automatic (you can leave), N = no: '
     read -r a
-    if [ "$a" = y ] || [ "$a" = Y ]; then
-        curl -sS -o /tmp/siem.sh https://raw.githubusercontent.com/7i77ux/group4-welcome/main/fixes/siem.sh \
-            && echo "   fixes/siem.sh downloaded, sha256 $(sha256sum /tmp/siem.sh | cut -c1-16)..." && sh /tmp/siem.sh
-    fi
+    case "$a" in
+        y|Y) MODE="" ;;
+        a|A) MODE=--yes ;;
+        *) exit 0 ;;
+    esac
+    curl -sS -o /tmp/siem.sh https://raw.githubusercontent.com/7i77ux/group4-welcome/main/fixes/siem.sh \
+        && echo "   fixes/siem.sh downloaded, sha256 $(sha256sum /tmp/siem.sh | cut -c1-16)..." && sh /tmp/siem.sh $MODE
 fi

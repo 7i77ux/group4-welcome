@@ -11,11 +11,15 @@
 #   6. move the data of the indexer to /srv/wazuh-data/wazuh-indexer (path.data), so the system disk stays ~70 %;
 #   7. checks.
 # Each step: state, reason, confirmation [y/N], backup in /root/fixes-backup-<date>, change, check.
-# Started by checks/state.sh on the SIEM (question at the end), or by hand:
+# Unattended: sudo sh siem.sh --yes  (every step answered yes; the second disk is released only if empty, then
+# delete it in PVE; it stops before installing if ports or old folders are still there; the result of the checks is
+# written on the Desktop of the user, without passwords).
+# Started by checks/state.sh on the SIEM (question at the end: y = step by step, a = automatic), or by hand:
 #   cd /tmp && curl -sSO https://raw.githubusercontent.com/7i77ux/group4-welcome/main/fixes/siem.sh && sudo sh siem.sh
 # Manual steps: DOCUMENTATION.md 10.33 (and the guide Guida_SIEM_Wazuh.md).
 set -u
 [ "$(id -u)" = 0 ] || { echo "Run it as root: sudo sh $0"; exit 1; }
+AUTO=no; [ "${1:-}" = --yes ] && AUTO=yes
 IP=$(ip -4 -o addr show | awk '$2!="lo" {split($4,a,"/"); print a[1]}' | head -n 1)
 case "$IP" in
     10.4.1.*) ;;
@@ -25,14 +29,21 @@ if mountpoint -q /srv/wazuh-data; then
     TWO=yes
 else
     TWO=no
-    printf 'No second disk on /srv/wazuh-data: one disk only (everything on /). Is this the SIEM, VM 407 (%s, %s)? [y/N] ' "$(hostname)" "$IP"
-    read -r a; { [ "$a" = y ] || [ "$a" = Y ]; } || { echo "Stopped."; exit 1; }
+    if [ "$AUTO" = yes ]; then
+        [ -f /var/log/wazuh-install.log ] || { echo "ERROR: automatic mode only on the SIEM (no /var/log/wazuh-install.log here)." >&2; exit 1; }
+        echo "One disk only (no /srv/wazuh-data): SIEM recognised by its LAN address and its Wazuh install log."
+    else
+        printf 'No second disk on /srv/wazuh-data: one disk only (everything on /). Is this the SIEM, VM 407 (%s, %s)? [y/N] ' "$(hostname)" "$IP"
+        read -r a; { [ "$a" = y ] || [ "$a" = Y ]; } || { echo "Stopped."; exit 1; }
+    fi
 fi
 VER=4.14
 DATA=/srv/wazuh-data/wazuh-indexer
 BK=/root/fixes-backup-$(date +%Y%m%d-%H%M)
 WORK=/root/wazuh-install
-ask() { printf '%s [y/N] ' "$1"; read -r a; [ "$a" = y ] || [ "$a" = Y ]; }
+ask() { printf '%s [y/N] ' "$1"; if [ "$AUTO" = yes ]; then echo "y (automatic)"; return 0; fi; read -r a; [ "$a" = y ] || [ "$a" = Y ]; }
+# choices that cannot be undone: in automatic mode the answer is no
+ask_keep() { printf '%s [y/N] ' "$1"; if [ "$AUTO" = yes ]; then echo "n (automatic: kept)"; return 1; fi; read -r a; [ "$a" = y ] || [ "$a" = Y ]; }
 ports() { ss -Htlnp | awk '{n=$4; sub(/.*:/,"",n); if (n ~ /^(443|1514|1515|9200|55000)$/) {split($6,a,"\""); print n"/"a[2]}}' | sort -u | tr '\n' ' '; }
 pkgs() { dpkg -l 'wazuh*' 'filebeat' 2>/dev/null | awk '$2 ~ /^(wazuh|filebeat)/ && $1 != "un" {print $2"["$1"]"}' | tr '\n' ' '; }
 
@@ -207,6 +218,10 @@ else
     fi
     [ -n "$(ports)" ] && echo "   WARN: ports still in use: the assistant will stop. Redo step 1."
     [ -e /usr/share/wazuh-dashboard ] && echo "   WARN: /usr/share/wazuh-dashboard still exists: the assistant will say 'Wazuh dashboard already installed'. Redo steps 2 and 4."
+    if [ "$AUTO" = yes ] && { [ -n "$(ports)" ] || [ -e /usr/share/wazuh-dashboard ]; }; then
+        echo "   STOP (automatic mode): the install would fail. Run the script again step by step and send the output."
+        exit 1
+    fi
     echo "   Why: official installation assistant (indexer, server, dashboard, Filebeat, certificates). 20-30 minutes:"
     echo "        do not close this window. At the end it prints the password of 'admin': write it in NOTES 1 only."
     if ask "   Start the installation?"; then
@@ -264,11 +279,19 @@ fi
 
 echo
 echo "== Step 7/7: checks"
+U=${SUDO_USER:-}; { [ -z "$U" ] || [ "$U" = root ]; } && U=$(getent passwd 1000 | cut -d: -f1)
+DESK=$(sudo -u "$U" xdg-user-dir DESKTOP 2>/dev/null); [ -d "$DESK" ] || DESK=$(getent passwd "$U" | cut -d: -f6)/Desktop
+RES=$DESK/siem-result-$(date +%F_%H%M).txt
+{
 for s in wazuh-indexer wazuh-manager wazuh-dashboard filebeat; do printf '   %-16s %s\n' "$s" "$(systemctl is-active "$s" 2>/dev/null)"; done
 echo "   ports: $(ports)"
 echo "   disks: system $(df -h / | awk 'NR==2 {print $5" used, "$4" free"}')$( [ "$TWO" = yes ] && df -h /srv/wazuh-data | awk 'NR==2 {print "; data "$5" used, "$4" free"}')"
 echo "   dpkg --audit: $( [ -z "$(dpkg --audit 2>/dev/null)" ] && echo clean || echo 'NOT clean' )"
 [ -f /etc/wazuh-dashboard/certs/dashboard.pem ] && echo "   dashboard: https://$IP  certificate SHA-256 $(openssl x509 -noout -fingerprint -sha256 -in /etc/wazuh-dashboard/certs/dashboard.pem | cut -d= -f2)"
 echo "   (compare that fingerprint in Firefox before accepting the warning; user admin, password printed by the install)"
+echo "   password of admin and of the other users: sudo tar -O -xf $WORK/wazuh-install-files.tar wazuh-install-files/wazuh-passwords.txt"
+} | tee "$RES"
+chown "$U:" "$RES" 2>/dev/null; chmod 600 "$RES"
+echo "== Result also on the Desktop of $U: $RES"
 echo "== Backups: $BK"
 echo "== Next: pfSense rule DMZ -> $IP TCP 1514-1515, agents on welcome and ns1 (guide, parts G and H); mother on the SIEM."
