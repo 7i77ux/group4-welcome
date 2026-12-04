@@ -1,6 +1,8 @@
 #!/bin/sh
 # SIEM (VM 407, LAN): repairs the half-done Wazuh installs of 2026-12-02 and installs Wazuh all-in-one again,
-# with the data of the indexer on the second disk (/srv/wazuh-data). One step at a time:
+# everything on one disk (recommended) or with the data of the indexer on the second disk. One step at a time:
+#   0. disks: grow the system partition after a resize in PVE, release the empty second disk (umount, fstab),
+#      remove old kernels and the package cache; stop if less than 12 GB are free;
 #   1. stop what is left running (manager, API, Filebeat), so that the ports 1514, 1515, 55000 are free;
 #   2. undo the bind mount of /usr/share/wazuh-dashboard (it made the package impossible to remove);
 #   3. remove the Wazuh packages (the dashboard was half removed, state rH);
@@ -39,6 +41,61 @@ echo "   disks: system $(df -h / | awk 'NR==2 {print $3" used of "$2", "$4" free
 echo "   RAM $(free -h | awk '/^Mem/ {print $2}'), $(nproc) cores; Wazuh packages: $(pkgs); ports in use: $(ports)"
 ask "Did you take a PVE snapshot of the SIEM?" || { echo "Take it first: PVE > VM 407 > Snapshots > Take Snapshot."; exit 1; }
 mkdir -p "$BK" && chmod 700 "$BK"
+
+echo
+echo "== Step 0/7: disks (programs, vulnerability data of the manager and data of the indexer need room)"
+ROOTDEV=$(findmnt -n -o SOURCE /)
+DISK=/dev/$(lsblk -no PKNAME "$ROOTDEV" | head -n 1)
+PART=$(echo "$ROOTDEV" | grep -oE '[0-9]+$')
+DSIZE=$(lsblk -bdno SIZE "$DISK"); PSIZE=$(lsblk -bdno SIZE "$ROOTDEV")
+UNALLOC=$(( (DSIZE - PSIZE) / 1073741824 ))
+gfree() { df -Pk / | awk 'NR==2 {print int($4/1024/1024)}'; }
+echo "   system disk $DISK $((DSIZE / 1073741824)) GB, partition $ROOTDEV $((PSIZE / 1073741824)) GB, not yet used: $UNALLOC GB; free on /: $(gfree) GB"
+# a. grow the system partition into the space added in PVE
+if [ "$UNALLOC" -ge 1 ]; then
+    echo "   Why: the disk was enlarged in PVE but the partition and its file system still have the old size."
+    if ask "   a. Grow $ROOTDEV to the whole disk (online, no reboot)?"; then
+        command -v growpart >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -q cloud-guest-utils >/dev/null 2>&1
+        before=$(gfree)
+        growpart "$DISK" "$PART" && resize2fs "$ROOTDEV" >/dev/null 2>&1
+        [ "$(gfree)" -gt "$before" ] && echo "   done: free on / now $(gfree) GB (was $before)" || echo "   ERROR: the partition did not grow (growpart $DISK $PART; resize2fs $ROOTDEV)"
+    fi
+fi
+# b. release the second disk if it holds nothing
+if [ "$TWO" = yes ]; then
+    USED=$(du -smx /srv/wazuh-data 2>/dev/null | cut -f1)
+    echo "   second disk on /srv/wazuh-data: ${USED} MB used ($(ls -A /srv/wazuh-data 2>/dev/null | grep -v lost+found | tr '\n' ' '))"
+    if [ "${USED:-0}" -lt 200 ]; then
+        echo "   Why: with everything on one disk there are no mounts or links in the Wazuh folders (what broke the"
+        echo "        installs of 2026-12-02) and the group uses less of its 200 GB."
+        if ask "   b. Release it (umount, line out of /etc/fstab; you delete the disk in PVE afterwards)?"; then
+            cp -a /etc/fstab "$BK/fstab.disk"
+            umount /srv/wazuh-data && grep -v 'wazuh-data' "$BK/fstab.disk" > "$BK/fstab.disk.new" && cat "$BK/fstab.disk.new" > /etc/fstab && systemctl daemon-reload
+            if mountpoint -q /srv/wazuh-data || grep -q 'wazuh-data' /etc/fstab; then
+                echo "   ERROR: still mounted or still in /etc/fstab; /etc/fstab restored"; cat "$BK/fstab.disk" > /etc/fstab
+            else
+                rmdir /srv/wazuh-data 2>/dev/null; TWO=no
+                echo "   done: released. In PVE, when you want: SIEM > Hardware > the 60 GB disk > Detach, then select 'Unused Disk' > Remove"
+            fi
+        fi
+    else
+        echo "   kept: it holds data (more than 200 MB)"
+    fi
+fi
+# c. room taken by old kernels and the package cache
+echo "   Why: old kernels and downloaded packages take room on / (the log of 2026-12-04 lists kernels 7.0.0-30 as not needed)."
+if ask "   c. Remove old kernels and unused packages, empty the package cache?"; then
+    before=$(gfree)
+    DEBIAN_FRONTEND=noninteractive apt-get -y -q autoremove >/dev/null 2>&1; apt-get clean
+    echo "   done: free on / now $(gfree) GB (was $before)"
+fi
+# d. enough room?
+if [ "$(gfree)" -lt 12 ]; then
+    echo "   STOP: $(gfree) GB free on /, at least 12 GB needed. In PVE: SIEM > Hardware > the system disk ($((DSIZE / 1073741824)) GB)"
+    echo "         > Disk Action > Resize > +35 GiB (one disk of 60 GB) or +15 GiB (if you keep the second disk),"
+    echo "         then run this script again: step 0a grows the partition."
+    exit 1
+fi
 
 echo
 echo "== Step 1/7: processes left running"
