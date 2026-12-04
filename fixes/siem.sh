@@ -19,7 +19,13 @@ case "$IP" in
     10.4.1.*) ;;
     *) echo "ERROR: this is not the SIEM (address $IP, expected 10.4.1.x in the LAN)." >&2; exit 1 ;;
 esac
-mountpoint -q /srv/wazuh-data || { echo "ERROR: /srv/wazuh-data (second disk) is not mounted: this is not the SIEM, or the disk is missing." >&2; exit 1; }
+if mountpoint -q /srv/wazuh-data; then
+    TWO=yes
+else
+    TWO=no
+    printf 'No second disk on /srv/wazuh-data: one disk only (everything on /). Is this the SIEM, VM 407 (%s, %s)? [y/N] ' "$(hostname)" "$IP"
+    read -r a; { [ "$a" = y ] || [ "$a" = Y ]; } || { echo "Stopped."; exit 1; }
+fi
 VER=4.14
 DATA=/srv/wazuh-data/wazuh-indexer
 BK=/root/fixes-backup-$(date +%Y%m%d-%H%M)
@@ -29,7 +35,7 @@ ports() { ss -Htlnp | awk '{n=$4; sub(/.*:/,"",n); if (n ~ /^(443|1514|1515|9200
 pkgs() { dpkg -l 'wazuh*' 'filebeat' 2>/dev/null | awk '$2 ~ /^(wazuh|filebeat)/ && $1 != "un" {print $2"["$1"]"}' | tr '\n' ' '; }
 
 echo "== SIEM $(hostname), $IP"
-echo "   disks: system $(df -h / | awk 'NR==2 {print $3" used of "$2", "$4" free"}'); data $(df -h /srv/wazuh-data | awk 'NR==2 {print $3" used of "$2", "$4" free"}')"
+echo "   disks: system $(df -h / | awk 'NR==2 {print $3" used of "$2", "$4" free"}')$( [ "$TWO" = yes ] && df -h /srv/wazuh-data | awk 'NR==2 {print "; data "$3" used of "$2", "$4" free"}')"
 echo "   RAM $(free -h | awk '/^Mem/ {print $2}'), $(nproc) cores; Wazuh packages: $(pkgs); ports in use: $(ports)"
 ask "Did you take a PVE snapshot of the SIEM?" || { echo "Take it first: PVE > VM 407 > Snapshots > Take Snapshot."; exit 1; }
 mkdir -p "$BK" && chmod 700 "$BK"
@@ -138,7 +144,7 @@ else
     echo "   data that the manager downloads into /var/ossec as soon as it starts); ports in use: $(ports)"
     if [ "$FREE" -lt 12 ]; then
         echo "   STOP: less than 12 GB free on /. On 2026-12-04 the install filled the disk with 9 GB free and rolled back."
-        echo "   Enlarge the system disk first (PVE: Hardware > the 25 GB disk > Resize +15 GiB; then"
+        echo "   Enlarge the system disk first (PVE: Hardware > the system disk > Resize; then"
         echo "   sudo growpart /dev/sda 2 && sudo resize2fs /dev/sda2), or free space (sudo apt-get clean)."
         exit 1
     fi
@@ -170,7 +176,9 @@ echo
 echo "== Step 6/7: data of the indexer on the second disk"
 CONF=/etc/wazuh-indexer/opensearch.yml
 CUR=$(grep -h '^path.data' "$CONF" 2>/dev/null | awk '{print $2}')
-if [ ! -f "$CONF" ]; then
+if [ "$TWO" = no ]; then
+    echo "   skipped: one disk only, the data of the indexer stays on / ($(df -h / | awk 'NR==2 {print $4}') free)"
+elif [ ! -f "$CONF" ]; then
     echo "   skipped: the indexer is not installed (step 5)"
 elif [ "$CUR" = "$DATA" ]; then
     echo "   already done: path.data = $DATA"
@@ -201,7 +209,7 @@ echo
 echo "== Step 7/7: checks"
 for s in wazuh-indexer wazuh-manager wazuh-dashboard filebeat; do printf '   %-16s %s\n' "$s" "$(systemctl is-active "$s" 2>/dev/null)"; done
 echo "   ports: $(ports)"
-echo "   disks: system $(df -h / | awk 'NR==2 {print $5" used, "$4" free"}'); data $(df -h /srv/wazuh-data | awk 'NR==2 {print $5" used, "$4" free"}')"
+echo "   disks: system $(df -h / | awk 'NR==2 {print $5" used, "$4" free"}')$( [ "$TWO" = yes ] && df -h /srv/wazuh-data | awk 'NR==2 {print "; data "$5" used, "$4" free"}')"
 echo "   dpkg --audit: $( [ -z "$(dpkg --audit 2>/dev/null)" ] && echo clean || echo 'NOT clean' )"
 [ -f /etc/wazuh-dashboard/certs/dashboard.pem ] && echo "   dashboard: https://$IP  certificate SHA-256 $(openssl x509 -noout -fingerprint -sha256 -in /etc/wazuh-dashboard/certs/dashboard.pem | cut -d= -f2)"
 echo "   (compare that fingerprint in Firefox before accepting the warning; user admin, password printed by the install)"

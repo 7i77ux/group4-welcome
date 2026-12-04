@@ -2,7 +2,7 @@
 # Read-only: state of this VM and what was done on it, also by others (any VM: SIEM, welcome, ns1, test...).
 # Identity, resources, network, accounts; packages installed or removed (apt history), sudo commands with user
 # and time, configuration files changed, services, ports, SSH; Wazuh if installed; signs of ice and the backdoor.
-# Passwords are masked; nothing is changed. Only on the SIEM (LAN address and /srv/wazuh-data mounted) it asks
+# Passwords are masked; nothing is changed. Only on the SIEM (LAN address and a Wazuh install log or /srv/wazuh-data) it asks
 # at the end whether to start fixes/siem.sh (install or repair Wazuh); nothing happens without 'y'. The report is also saved on the Desktop of the user who ran sudo
 # (state-<date>_<time>-<host>.txt, readable only by that user), to open with a double click.
 # Run it as root:
@@ -143,7 +143,7 @@ echo
 echo "== Saved on the Desktop of $U: $OUT (double click to open it)"
 
 # only on the SIEM: offer the installer, never without asking
-if mountpoint -q /srv/wazuh-data 2>/dev/null && ip -4 -o addr show | grep -q ' 10\.4\.1\.'; then
+if ip -4 -o addr show | grep -q ' 10\.4\.1\.' && { mountpoint -q /srv/wazuh-data 2>/dev/null || [ -f /var/log/wazuh-install.log ]; }; then
     echo
     printf 'This is the SIEM. Install or repair Wazuh now with fixes/siem.sh (it asks before every step)? [y/N] '
     read -r a
