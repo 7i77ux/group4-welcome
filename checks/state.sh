@@ -3,7 +3,8 @@
 # Identity, resources, network, accounts; packages installed or removed (apt history), sudo commands with user
 # and time, configuration files changed, services, ports, SSH; Wazuh if installed; signs of ice and the backdoor.
 # Passwords are masked; nothing is changed. Only on the SIEM (LAN address and a Wazuh install log or /srv/wazuh-data) it asks
-# at the end whether to start fixes/siem.sh (install or repair Wazuh); nothing happens without 'y'. The report is also saved on the Desktop of the user who ran sudo
+# at the end whether to start fixes/siem.sh (install or repair Wazuh); on every VM it then asks whether to remove the
+# downloaded scripts with fixes/cleanup_repo.sh. Nothing happens without 'y' (or 'a'). The report is also saved on the Desktop of the user who ran sudo
 # (state-<date>_<time>-<host>.txt, readable only by that user), to open with a double click.
 # Run it as root:
 #   cd /root && curl -sSO https://raw.githubusercontent.com/7i77ux/group4-welcome/main/checks/state.sh && sha256sum state.sh && sh state.sh
@@ -147,11 +148,22 @@ if ip -4 -o addr show | grep -q ' 10\.4\.1\.' && { mountpoint -q /srv/wazuh-data
     echo
     printf 'This is the SIEM. Install or repair Wazuh now with fixes/siem.sh? y = step by step, a = automatic (you can leave), N = no: '
     read -r a
+    MODE=none
     case "$a" in
         y|Y) MODE="" ;;
         a|A) MODE=--yes ;;
-        *) exit 0 ;;
     esac
-    curl -sS -o /tmp/siem.sh https://raw.githubusercontent.com/7i77ux/group4-welcome/main/fixes/siem.sh \
-        && echo "   fixes/siem.sh downloaded, sha256 $(sha256sum /tmp/siem.sh | cut -c1-16)..." && sh /tmp/siem.sh $MODE
+    if [ "$MODE" != none ]; then
+        curl -sSf -o /tmp/siem.sh https://raw.githubusercontent.com/7i77ux/group4-welcome/main/fixes/siem.sh \
+            && echo "   fixes/siem.sh downloaded, sha256 $(sha256sum /tmp/siem.sh | cut -c1-16)..." && sh /tmp/siem.sh $MODE
+    fi
+fi
+
+# on every VM: offer to remove the scripts we downloaded (this one included), never without asking
+echo
+printf 'Remove the scripts downloaded on this VM (incident.sh, state.sh, siem.sh...) with fixes/cleanup_repo.sh? It asks before every step; evidence, backups and /root/wazuh-install are kept. [y/N] '
+read -r a
+if [ "$a" = y ] || [ "$a" = Y ]; then
+    curl -sSf -o /tmp/cleanup_repo.sh https://raw.githubusercontent.com/7i77ux/group4-welcome/main/fixes/cleanup_repo.sh \
+        && echo "   fixes/cleanup_repo.sh downloaded, sha256 $(sha256sum /tmp/cleanup_repo.sh | cut -c1-16)..." && sh /tmp/cleanup_repo.sh
 fi
