@@ -63,8 +63,13 @@ else
     echo "        need the second disk (1.1 GB, it does not grow): the data that grows is the indexer's (step 6)."
     if ask "   Unmount it and remove its line from /etc/fstab (copy in $BK/fstab)?"; then
         cp -a /etc/fstab "$BK/fstab"
-        [ -n "$M" ] && umount /usr/share/wazuh-dashboard
-        [ -n "$F" ] && grep -v 'wazuh-dashboard' "$BK/fstab" > "$BK/fstab.new" && cat "$BK/fstab.new" > /etc/fstab
+        [ -n "$F" ] && grep -v 'wazuh-dashboard' "$BK/fstab" > "$BK/fstab.new" && cat "$BK/fstab.new" > /etc/fstab && systemctl daemon-reload
+        # the bind mount may be stacked (fstab + by hand): unmount every layer, lazily if busy
+        i=0
+        while findmnt -n /usr/share/wazuh-dashboard >/dev/null 2>&1 && [ $i -lt 5 ]; do
+            umount /usr/share/wazuh-dashboard 2>/dev/null || umount -l /usr/share/wazuh-dashboard
+            i=$((i+1))
+        done
         if findmnt -n /usr/share/wazuh-dashboard >/dev/null || grep -q 'wazuh-dashboard' /etc/fstab || ! grep -q 'wazuh-data' /etc/fstab; then
             echo "   ERROR: check failed, /etc/fstab restored"; cat "$BK/fstab" > /etc/fstab
         else
@@ -113,7 +118,10 @@ else
     if ask "   Remove them?"; then
         tar -czf "$BK/wazuh-leftover-config.tgz" /etc/wazuh-indexer /etc/wazuh-dashboard /etc/filebeat /var/ossec/etc 2>/dev/null
         for f in $OLD; do mv "$f" "$BK/old-$(echo "$f" | tr / _)"; done
-        for d in $L; do rm -rf -- "$d"; done
+        for d in $L; do
+            if findmnt -n "$d" >/dev/null 2>&1; then echo "   SKIPPED $d: still a mount point (redo step 2)"; continue; fi
+            rm -rf -- "$d"
+        done
         left=""; for d in $L; do [ -e "$d" ] && left="$left $d"; done
         [ -z "$left" ] && echo "   done: removed; configuration copy $BK/wazuh-leftover-config.tgz" || echo "   ERROR: still there:$left"
     fi
@@ -129,6 +137,7 @@ else
     echo "   free on the system disk: ${FREE} GB (the install needs about 5 GB); ports in use: $(ports)"
     [ "$FREE" -lt 5 ] && echo "   WARN: less than 5 GB free on /: the install may fail with 'No space left on device'"
     [ -n "$(ports)" ] && echo "   WARN: ports still in use: the assistant will stop. Redo step 1."
+    [ -e /usr/share/wazuh-dashboard ] && echo "   WARN: /usr/share/wazuh-dashboard still exists: the assistant will say 'Wazuh dashboard already installed'. Redo steps 2 and 4."
     echo "   Why: official installation assistant (indexer, server, dashboard, Filebeat, certificates). 20-30 minutes:"
     echo "        do not close this window. At the end it prints the password of 'admin': write it in NOTES 1 only."
     if ask "   Start the installation?"; then
