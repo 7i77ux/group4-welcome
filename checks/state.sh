@@ -99,6 +99,22 @@ p "/etc/ssh/sshd_config" "$(stat -c '%s bytes, %y' /etc/ssh/sshd_config 2>/dev/n
 x=$(find /root /home -name 'authorized_keys*' 2>/dev/null | while read -r f; do echo "$f ($(grep -c . "$f") keys: $(awk '{print $NF}' "$f" | tr '\n' ' '))"; done | tr '\n' ';')
 p "authorized keys" "${x:-none}"
 
+echo "-- Suricata alerts (last $DAYS days)"
+if [ -f /var/log/suricata/fast.log ]; then
+    SINCE=$(date -d "-$DAYS days" +%Y%m%d)
+    A=$(zcat -f /var/log/suricata/fast.log* 2>/dev/null | awk -v s="$SINCE" '{d=substr($1,7,4) substr($1,1,2) substr($1,4,2); if (d>=s) print}')
+    p "alerts" "$(echo "$A" | grep -c .) since $(date -d "-$DAYS days" +%F); Suricata $(systemctl is-active suricata 2>/dev/null)"
+    if [ -n "$A" ]; then
+        echo "   most frequent signatures (count, [gid:sid:rev] name):"
+        echo "$A" | awk -F'[[][*][*][]]' 'NF>2 {print $2}' | sed -E 's/^ +//; s/ +$//' | sort | uniq -c | sort -rn | head -n 10 | cut -c1-120 | sed 's/^/     /'
+        echo "   most frequent sources (count, address):"
+        echo "$A" | grep -oE '[}] [0-9.]+' | awk '{print $2}' | sort | uniq -c | sort -rn | head -n 10 | sed 's/^/     /'
+        echo "   first and last alert: $(echo "$A" | sed -n '1p;$p' | cut -c1-19 | tr '\n' ' ')"
+    fi
+else
+    p "Suricata" "not installed on this VM"
+fi
+
 echo "-- Wazuh"
 W=$(dpkg -l 'wazuh*' 'filebeat' 2>/dev/null | awk '$2 ~ /^(wazuh|filebeat)/ && $1 != "un" {print $2" "$3" ["$1"]"}')
 if [ -n "$W" ]; then
