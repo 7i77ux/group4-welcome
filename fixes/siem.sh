@@ -134,8 +134,14 @@ if [ "$(systemctl is-active wazuh-manager 2>/dev/null)" = active ] && [ "$(syste
     echo "   already installed and running"
 else
     FREE=$(df -Pk / | awk 'NR==2 {print int($4/1024/1024)}')
-    echo "   free on the system disk: ${FREE} GB (the install needs about 5 GB); ports in use: $(ports)"
-    [ "$FREE" -lt 5 ] && echo "   WARN: less than 5 GB free on /: the install may fail with 'No space left on device'"
+    echo "   free on the system disk: ${FREE} GB (needed: at least 12 GB: packages, their apt cache, and the vulnerability"
+    echo "   data that the manager downloads into /var/ossec as soon as it starts); ports in use: $(ports)"
+    if [ "$FREE" -lt 12 ]; then
+        echo "   STOP: less than 12 GB free on /. On 2026-12-04 the install filled the disk with 9 GB free and rolled back."
+        echo "   Enlarge the system disk first (PVE: Hardware > the 25 GB disk > Resize +15 GiB; then"
+        echo "   sudo growpart /dev/sda 2 && sudo resize2fs /dev/sda2), or free space (sudo apt-get clean)."
+        exit 1
+    fi
     [ -n "$(ports)" ] && echo "   WARN: ports still in use: the assistant will stop. Redo step 1."
     [ -e /usr/share/wazuh-dashboard ] && echo "   WARN: /usr/share/wazuh-dashboard still exists: the assistant will say 'Wazuh dashboard already installed'. Redo steps 2 and 4."
     echo "   Why: official installation assistant (indexer, server, dashboard, Filebeat, certificates). 20-30 minutes:"
@@ -146,6 +152,7 @@ else
         echo "   wazuh-install.sh sha256 $(sha256sum wazuh-install.sh | cut -c1-16)..."
         if bash ./wazuh-install.sh -a; then
             chmod 600 "$WORK/wazuh-install-files.tar" 2>/dev/null
+            apt-get clean
             sed -i 's/^deb /#deb /' /etc/apt/sources.list.d/wazuh.list 2>/dev/null && apt-get update -q >/dev/null 2>&1
             echo "   done: installed; passwords in $WORK/wazuh-install-files.tar (root only); Wazuh repository disabled"
             echo "   to read the passwords again: tar -O -xf $WORK/wazuh-install-files.tar wazuh-install-files/wazuh-passwords.txt"
