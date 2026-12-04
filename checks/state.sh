@@ -2,7 +2,8 @@
 # Read-only: state of this VM and what was done on it, also by others (any VM: SIEM, welcome, ns1, test...).
 # Identity, resources, network, accounts; packages installed or removed (apt history), sudo commands with user
 # and time, configuration files changed, services, ports, SSH; Wazuh if installed; signs of ice and the backdoor.
-# Passwords are masked; nothing is changed. The report is also saved on the Desktop of the user who ran sudo
+# Passwords are masked; nothing is changed. Only on the SIEM (LAN address and /srv/wazuh-data mounted) it asks
+# at the end whether to start fixes/siem.sh (install or repair Wazuh); nothing happens without 'y'. The report is also saved on the Desktop of the user who ran sudo
 # (state-<date>_<time>-<host>.txt, readable only by that user), to open with a double click.
 # Run it as root:
 #   cd /root && curl -sSO https://raw.githubusercontent.com/7i77ux/group4-welcome/main/checks/state.sh && sha256sum state.sh && sh state.sh
@@ -140,3 +141,14 @@ p "mother SSH logins ($DAYS days)" "$(journalctl -u ssh --since "-$DAYS days" --
 chown "$U:" "$OUT" 2>/dev/null
 echo
 echo "== Saved on the Desktop of $U: $OUT (double click to open it)"
+
+# only on the SIEM: offer the installer, never without asking
+if mountpoint -q /srv/wazuh-data 2>/dev/null && ip -4 -o addr show | grep -q ' 10\.4\.1\.'; then
+    echo
+    printf 'This is the SIEM. Install or repair Wazuh now with fixes/siem.sh (it asks before every step)? [y/N] '
+    read -r a
+    if [ "$a" = y ] || [ "$a" = Y ]; then
+        curl -sS -o /tmp/siem.sh https://raw.githubusercontent.com/7i77ux/group4-welcome/main/fixes/siem.sh \
+            && echo "   fixes/siem.sh downloaded, sha256 $(sha256sum /tmp/siem.sh | cut -c1-16)..." && sh /tmp/siem.sh
+    fi
+fi
