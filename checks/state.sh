@@ -111,7 +111,7 @@ if [ -n "$W" ]; then
     [ -x /var/ossec/bin/wazuh-control ] && p "version" "$(/var/ossec/bin/wazuh-control info 2>/dev/null | grep -i version | cut -d= -f2 | tr -d '"')"
     [ -x /var/ossec/bin/agent_control ] && p "agents" "$(/var/ossec/bin/agent_control -l 2>/dev/null | grep -E '^ +ID' | sed -E 's/ +ID: ([0-9]+), Name: ([^,]+), IP: ([^,]+), (.*)/\1 \2 \3 \4/' | tr '\n' ';')"
     p "repository" "$(grep -h 'packages.wazuh.com' /etc/apt/sources.list.d/* 2>/dev/null | cut -c1-12 | tr '\n' ' ') (#deb = disabled)"
-    p "install files" "$(ls -l /root/wazuh-install-files.tar /home/*/wazuh-install-files.tar /home/*/*/wazuh-install-files.tar 2>/dev/null | awk '{print $1" "$3" "$NF}' | tr '\n' ';')"
+    p "install files" "$(ls -l /root/wazuh-install/wazuh-install-files.tar /root/wazuh-install-files.tar /home/*/wazuh-install-files.tar /home/*/*/wazuh-install-files.tar 2>/dev/null | awk '{print $1" "$3" "$NF}' | tr '\n' ';')"
     [ -f /etc/wazuh-dashboard/certs/dashboard.pem ] && p "dashboard certificate" "$(openssl x509 -noout -fingerprint -sha256 -in /etc/wazuh-dashboard/certs/dashboard.pem 2>/dev/null | cut -d= -f2 | cut -c1-23)..."
 else
     p "packages" "none installed"
