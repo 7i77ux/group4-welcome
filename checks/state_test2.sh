@@ -927,7 +927,7 @@ if [ "$PROFILE" = siem ]; then
         unhtml() { sed -e 's/&lt;/</g' -e 's/&gt;/>/g' -e 's/&quot;/"/g' -e "s/&#0*39;/'/g" -e 's/&amp;/\&/g'; }
         exe() {
             pcurl --data-urlencode "__csrf_magic=$TK" --data-urlencode "txtCommand=$1" --data-urlencode "submit=EXEC" "$PF/diag_command.php" > "$W/pf.html"
-            awk '/Shell Output/ {f=1} f' "$W/pf.html" | sed -n '/<pre/,/<\/pre>/p' | sed -e 's/.*<pre[^>]*>//' -e 's#</pre>.*##' | unhtml
+            awk '/Shell Output/ {f=1} f && !p && /<pre/ {p=1; sub(/.*<pre[^>]*>/, "")} p {if (index($0, "</pre>")) {sub(/<\/pre>.*/, ""); print; exit} print}' "$W/pf.html" | unhtml
         }
         pf_fallback() {
             FB=$DESK/pfsense-command-$DATE.txt
