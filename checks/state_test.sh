@@ -9,7 +9,9 @@
 # /root/quarantine-<date>-<machine>/ (root only, MANIFEST with sha256 and original path), every file we change is
 # copied first into /root/fixes-backup-<date>-disinfection/. The whole session (questions, answers, outputs, times)
 # is recorded with script(1) in /root/disinfection-<date>-<machine>.log; the state before and after and the result of
-# each step also go into a summary on the Desktop of the user who ran sudo (or in his home folder).
+# each step also go into a summary on the Desktop of the user who ran sudo (or in that user's home folder).
+# A complete read-only check of the machine runs before and after the cleaning (services, ports, TLS, SSH, accounts,
+# integrity of the system programs, Suricata alerts; on welcome also: was customer data read by the attacker?).
 # Run it again later (the next morning after 02:05): every step must say "nothing to do".
 # Same code in state_welcome.sh, state_ns1.sh, state_test.sh, state_test2.sh, state_siem.sh, state_employee.sh:
 # only PROFILE changes.
@@ -199,6 +201,235 @@ state_full() {
     p "logins as aptusr or root (whole journal)" "$(journalctl -u ssh --no-pager 2>/dev/null | grep -cE 'Accepted [a-z-]+ for (aptusr|root) ')"
 }
 
+# ---------- complete check of the machine (read-only, also on a clean machine)
+ck() { printf '   %-4s %-38s %s\n' "$1" "$2" "$3"; }
+svc() {
+    for s in "$@"; do
+        if systemctl cat "$s.service" >/dev/null 2>&1; then
+            st=$(systemctl is-active "$s" 2>/dev/null); en=$(systemctl is-enabled "$s" 2>/dev/null)
+            if [ "$st" = active ]; then ck OK "service $s" "active, at boot: $en"; else ck FAIL "service $s" "$st, at boot: $en"; fi
+        else
+            ck INFO "service $s" "not installed"
+        fi
+    done
+}
+port_on() { ss -Htln 2>/dev/null | awk '{print $4}' | grep -qE "[:.]$1\$"; }
+port_net() { ss -Htln 2>/dev/null | awk '{print $4}' | grep -E "[:.]$1\$" | grep -qvE '^(127\.|\[::1\])'; }
+ports_expect() { for x in "$@"; do if port_on "$x"; then ck OK "port $x" "listening"; else ck FAIL "port $x" "not listening"; fi; done; }
+ports_closed() { for x in "$@"; do if port_net "$x"; then ck WARN "port $x" "open on the network (should be closed)"; else ck OK "port $x" "closed to the network"; fi; done; }
+mask() {
+    sed -E -e 's/( -p|--password[= ]|[Pp]assword[=: ]+|IDENTIFIED BY +|passwd -[0-9a-z]+ +)[^ ;|]+/\1*****/g' \
+           -e 's/(echo +)[^|]*(\| *(chpasswd|sudo -S|passwd))/\1*****\2/g'
+}
+# moments of the attack (local time): S = known action of the attacker, W = only an hourly run of ice
+win() {
+    d=${1% *}; t=${1#* }; h=${t%:*}; m=${t#*:}
+    case "$d $h" in
+        "2026-11-19 13") echo "S:order 1 of ice (11-19 13:26-13:40)"; return ;;
+        "2026-11-22 11"|"2026-11-22 12") echo "S:order 2 of ice (11-22 11:15-12:03)"; return ;;
+        "2026-12-02 10") echo "S:order 3 of ice (12-02 10:28)"; return ;;
+    esac
+    case "$d" in 2026-11-1[0-8]|2026-11-0*|2026-10-*) ;; *)
+        case "$h" in
+            01) [ "$m" -ge 15 ] && { echo "S:night run of the backdoors (01:15-02:05)"; return; } ;;
+            02) [ "$m" -le 5 ] && { echo "S:night run of the backdoors (01:15-02:05)"; return; } ;;
+        esac ;;
+    esac
+    case "$m" in 30|31|32|33|34|35) echo "W:same minutes as the hourly run of ice (:30), maybe a coincidence" ;; esac
+}
+wlabel() { w=$(win "$1"); [ -n "$w" ] && echo " (${w#?:})"; }
+
+cust_data() {
+    V=/var/vmail/group4.umons
+    SP='vmail|Maildir|mysql|mariadb|group4-mail|\.pw|virtual_users|virtual_aliases|/var/lib/mysql|dump|tar |zip|scp |rsync|base64|ncat|nc |curl .*(-T|--upload|-F |--data|-d )'
+    L=$(journalctl _COMM=sudo --since 2026-11-01 -o short-iso --no-pager 2>/dev/null | grep 'COMMAND=' | grep -E "COMMAND=.*($SP)")
+    S=$(echo "$L" | grep -E ' (mother|aptusr|root) : ' | grep .)
+    if [ -z "$S" ]; then
+        ck OK "sudo commands on customer data" "none by mother, aptusr or root since 11-01 (team: $(echo "$L" | grep -c ' user : '))"
+    else
+        ck WARN "sudo commands on customer data" "$(echo "$S" | grep -c .) by mother, aptusr or root since 11-01 (team: $(echo "$L" | grep -c ' user : ')):"
+        echo "$S" | mask | sed -E 's/^([0-9T:-]{16})[^ ]* [^ ]+ sudo\[[0-9]+\]: +/\1 /' | cut -c1-170 | head -15 | sed 's/^/          /'
+    fi
+    for h in /root/.bash_history /root/.mysql_history /root/.mariadb_history /home/*/.bash_history /home/*/.mysql_history /home/*/.mariadb_history; do
+        [ -f "$h" ] || continue
+        n=$(grep -cE "$SP" "$h" 2>/dev/null)
+        case "$h" in
+            */mother/*|*/aptusr/*) [ "$n" -gt 0 ] && ck WARN "history $h" "$n commands on customer data" ;;
+            *) [ "$n" -gt 0 ] && ck INFO "history $h" "$n commands on customer data (last read $(stat -c %x "$h" | cut -c1-16))" ;;
+        esac
+    done
+    if [ -d "$V" ]; then
+        if findmnt -no OPTIONS -T "$V" 2>/dev/null | grep -q noatime; then
+            ck WARN "mailbox reads" "file system mounted noatime: reads leave no trace"
+        else
+            LG=$W/imap-logins
+            journalctl -u dovecot --since 2026-11-01 -o short-unix --no-pager 2>/dev/null \
+                | sed -nE -e 's/^([0-9]+)[.0-9]* .*imap-login: Login: user=<([^>]+)>.*/\2 \1/p' -e 's/^([0-9]+)[.0-9]* .*imap\(([^)]+)\).*/\2 \1/p' > "$LG"
+            [ -s "$LG" ] || ck WARN "IMAP sessions in the journal" "none found since 11-01: reads cannot be matched to logins (check the Dovecot log)"
+            for d in "$V"/*/; do
+                [ -d "$d" ] || continue
+                u=$(basename "$d"); a=$u@group4.umons
+                n=$(find "$d" -type f \( -path '*/cur/*' -o -path '*/new/*' \) 2>/dev/null | wc -l)
+                R=$(find "$d" -type f \( -path '*/cur/*' -o -path '*/new/*' \) -printf '%A@ %T@\n' 2>/dev/null \
+                    | awk '$1-$2>60 {print int($1/60)*60}' | sort | uniq -c | awk '$1>=5 {print $2":"$1}')
+                sus=; okb=0
+                for b in $R; do
+                    t=${b%:*}; c=${b#*:}
+                    if awk -v u="$a" -v t="$t" '$1==u && $2>=t-900 && $2<=t+120 {f=1} END {exit !f}' "$LG"; then
+                        okb=$((okb + 1))
+                    else
+                        tm=$(date -d @"$t" '+%F %H:%M'); w=$(win "$tm"); sus="$sus $tm, $c messages${w:+, ${w#?:}};"
+                    fi
+                done
+                last=$(awk -v u="$a" '$1==u {l=$2} END {print l}' "$LG"); [ -n "$last" ] && last=$(date -d @"$last" '+%F %H:%M') || last=never
+                if [ -n "$sus" ] && [ -s "$LG" ]; then ck WARN "mailbox $u" "$n messages; read WITHOUT an IMAP session of $u:$sus last login $last"
+                elif [ -n "$sus" ]; then ck INFO "mailbox $u" "$n messages; group reads:$sus (no IMAP log to compare)"
+                else ck OK "mailbox $u" "$n messages; $okb group reads, all during an IMAP session of $u; last login $last"; fi
+            done
+            ck INFO "IMAP logins since 11-01 (user from)" "$(journalctl -u dovecot --since 2026-11-01 --no-pager 2>/dev/null | grep -oE 'Login: user=<[^>]+>.*rip=[0-9a-f.:]+' | sed -E 's/Login: user=<([^>]+)>.*rip=([0-9a-f.:]+)/\1 \2/' | sort | uniq -c | awk '{print $2" from "$3" ("$1")"}' | tr '\n' ';')"
+        fi
+    else
+        ck INFO "mailboxes" "$V not found"
+    fi
+    for f in /etc/group4-mail/*.pw /usr/bin/mariadb-dump /usr/bin/mysqldump /etc/postfix/mysql-*.cf /etc/dovecot/conf.d/99-group4-virtual.conf; do
+        [ -f "$f" ] && [ ! -L "$f" ] || continue
+        at=$(date -d @"$(stat -c %X "$f")" '+%F %H:%M'); w=$(win "$at")
+        case "$f:$w" in
+            /etc/postfix/*|/etc/dovecot/*) ck INFO "last read of $f" "$at (read by the service itself)" ;;
+            *:S:*) ck WARN "last read of $f" "$at (${w#S:})" ;;
+            *) ck INFO "last read of $f" "$at$(wlabel "$at")" ;;
+        esac
+    done
+    MU=$(id -u mother 2>/dev/null); AU=999
+    x=$(journalctl -t postfix/pickup --since 2026-11-01 --no-pager 2>/dev/null | grep -oE 'uid=[0-9]+ from=<[^>]*>' | sort | uniq -c | awk '{print $2" "$3" ("$1")"}' | tr '\n' ';')
+    if echo "$x" | grep -qE "uid=(${MU:-x}|$AU) "; then ck WARN "mail sent by local programs" "$x"; else ck INFO "mail sent by local programs" "${x:-none}"; fi
+    x=$(find /var/www -type f -name '*.php' -newermt 2026-11-04 2>/dev/null | tr '\n' ' '); ck INFO "PHP files changed since 11-04" "${x:-none}"
+    x=$(zcat -f /var/log/nginx/access.log* 2>/dev/null | grep -cE '\.pw|/etc/passwd|\.git/|phpmyadmin|\.env|\.sql|dump'); ck INFO "web requests for sensitive paths" "${x:-0}"
+    if command -v mariadb >/dev/null 2>&1; then
+        x=$(mariadb -N -B -e "SELECT COUNT(*), SUM(active=1), SUM(active=0) FROM mailserver.virtual_users" 2>/dev/null | tr '\t' ' ')
+        ck INFO "database accounts (all active waiting)" "${x:-not readable}"
+        x=$(journalctl -u mariadb --since 2026-11-01 --no-pager 2>/dev/null | grep -c 'Access denied')
+        if [ "${x:-0}" -gt 0 ]; then ck WARN "database: refused logins since 11-01" "$x"; else ck OK "database: refused logins since 11-01" "0"; fi
+    fi
+}
+
+full_check() {
+    echo "-- system"
+    x=$(systemctl --failed --no-legend --plain 2>/dev/null | awk '{print $1}' | tr '\n' ' ')
+    if [ -z "$x" ]; then ck OK "failed services" "none"; else ck FAIL "failed services" "$x"; fi
+    x=$(df -P / | awk 'NR==2 {sub("%","",$5); print $5}')
+    if [ "$x" -ge 95 ]; then ck FAIL "disk /" "$x% used"; elif [ "$x" -ge 85 ]; then ck WARN "disk /" "$x% used"; else ck OK "disk /" "$x% used"; fi
+    ck INFO "memory" "$(free -m | awk '/^Mem/ {print $7" MB available of "$2" MB"}')"
+    x=$(timedatectl show -p NTPSynchronized --value 2>/dev/null)
+    if [ "$x" = yes ]; then ck OK "clock synchronised (NTP)" "yes"; else ck WARN "clock synchronised (NTP)" "${x:-unknown}: log times may be wrong"; fi
+    x=$(apt list --upgradable 2>/dev/null | grep -c upgradable); y=$(apt list --upgradable 2>/dev/null | grep -c -- '-security')
+    if [ "$y" -gt 0 ]; then ck WARN "security updates waiting" "$y (of $x updates)"; else ck OK "security updates waiting" "0 ($x other updates)"; fi
+    echo "-- accounts and access"
+    x=$(getent group sudo | cut -d: -f4)
+    case ",$x," in *,mother,*|*,aptusr,*) ck FAIL "members of sudo" "$x" ;; *) ck OK "members of sudo" "$x" ;; esac
+    x=$(awk -F: '$3==0 || ($3>=1000 && $3<60000) {print $1":"$7}' /etc/passwd | while IFS=: read -r u s; do
+            case "$s" in */nologin|*/false|'') continue ;; esac
+            [ "$(passwd -S "$u" 2>/dev/null | awk '{print $2}')" = P ] && printf '%s ' "$u"
+        done)
+    ck INFO "accounts that can log in" "${x:-none}"
+    x=$(prl); if [ "$x" = no ]; then ck OK "SSH: root login" "refused"; else ck WARN "SSH: root login" "$x"; fi
+    x=$(sshd -T 2>/dev/null | awk '$1=="usepam" {print $2}'); if [ "$x" = yes ]; then ck OK "SSH: PAM" "yes"; else ck WARN "SSH: PAM" "${x:-?}"; fi
+    ck INFO "SSH: password logins" "$(sshd -T 2>/dev/null | awk '$1=="passwordauthentication" {print $2}')"
+    x=$(journalctl -u ssh --since -7d --no-pager 2>/dev/null | grep -oE 'Accepted [a-z-]+ for [^ ]+ from [0-9a-f.:]+' | awk '{print $4"@"$6}' | sort | uniq -c | awk '{print $2" ("$1")"}' | tr '\n' ' ')
+    ck INFO "SSH logins, 7 days (user@source)" "${x:-none}"
+    ck INFO "SSH refused or failed, 7 days" "$(journalctl -u ssh --since -7d --no-pager 2>/dev/null | grep -cE 'Failed password|Invalid user|not allowed|expired')"
+    echo "-- integrity"
+    PK=$(dpkg-query -W -f='${Package}\n' openssh-server openssh-client sudo passwd login util-linux procps coreutils findutils cron bash dash libpam-modules libpam-runtime iproute2 systemd 2>/dev/null | tr '\n' ' ')
+    x=$(dpkg --verify $PK 2>/dev/null | awk '$2 != "c" && $NF ~ /^\/(usr\/)?(s?bin|lib|lib64|libexec)\//' | head -10 | tr '\n' ';')
+    if [ -z "$x" ]; then ck OK "system programs unchanged" "dpkg --verify of $(echo $PK | wc -w) packages (ssh, sudo, login, cron, shells, ps, ss...)"
+    else ck FAIL "system programs changed" "$x"; fi
+    x=$(find /usr/bin /usr/sbin /usr/local/bin /usr/local/sbin -xdev -type f -perm -4000 -newermt 2026-11-04 2>/dev/null | while read -r f; do dpkg -S "$f" >/dev/null 2>&1 || printf '%s ' "$f"; done)
+    if [ -z "$x" ]; then ck OK "new setuid programs" "none"; else ck FAIL "new setuid programs" "$x"; fi
+    if [ -s /etc/ld.so.preload ]; then ck FAIL "/etc/ld.so.preload" "present"; else ck OK "/etc/ld.so.preload" "absent"; fi
+    x=$(find /etc/systemd/system -maxdepth 1 -type f -newermt 2026-11-04 2>/dev/null | tr '\n' ' '); ck INFO "systemd units added since 11-04" "${x:-none}"
+    for f in /home/*/.thunderbird/*/logins.json /root/.thunderbird/*/logins.json; do
+        [ -f "$f" ] || continue
+        at=$(date -d @"$(stat -c %X "$f")" '+%F %H:%M'); ck INFO "saved mail passwords $f" "last read $at$(wlabel "$at")"
+    done
+    case "$PROFILE" in
+    welcome)
+        echo "-- services of welcome"
+        svc nginx postfix dovecot mariadb suricata
+        x=$(systemctl list-units --type=service --all --no-legend --plain 'php*-fpm.service' 2>/dev/null | awk '{print $1}' | head -1); [ -n "$x" ] && svc "${x%.service}"
+        ports_expect 25 80 443 587 993
+        ports_closed 143 110 995 3306
+        if ! command -v nginx >/dev/null 2>&1; then ck INFO "nginx configuration" "nginx not installed"
+        elif nginx -t >/dev/null 2>&1; then ck OK "nginx configuration" "valid (nginx -t)"; else ck FAIL "nginx configuration" "$(nginx -t 2>&1 | tail -1)"; fi
+        if command -v postfix >/dev/null 2>&1; then
+            x=$(postfix check 2>&1 | head -2 | tr '\n' ' '); if [ -z "$x" ]; then ck OK "postfix configuration" "valid (postfix check)"; else ck WARN "postfix check" "$x"; fi
+            x=$(postconf -h mynetworks 2>/dev/null); case "$x" in '') ck INFO "postfix mynetworks" "not readable" ;; *10.*|*0.0.0.0*|*192.168.*|*172.*) ck FAIL "postfix mynetworks" "$x (open relay risk)" ;; *) ck OK "postfix mynetworks" "$x" ;; esac
+        else
+            ck INFO "postfix configuration" "postfix not installed"
+        fi
+        for pt in 25 587; do
+            x=$(echo QUIT | timeout 8 openssl s_client -starttls smtp -connect 127.0.0.1:$pt -brief 2>&1 | grep -E 'Protocol version|Peer certificate' | tr '\n' ' ')
+            if [ -n "$x" ]; then ck OK "TLS on $pt (STARTTLS)" "$x"; else ck FAIL "TLS on $pt (STARTTLS)" "no TLS handshake"; fi
+        done
+        x=$(echo | timeout 8 openssl s_client -connect 127.0.0.1:993 -brief 2>&1 | grep -E 'Protocol version|Peer certificate' | tr '\n' ' ')
+        if [ -n "$x" ]; then ck OK "TLS on 993 (IMAPS)" "$x"; else ck FAIL "TLS on 993 (IMAPS)" "no TLS handshake"; fi
+        for f in /etc/ssl/group4/group4.crt /etc/ssl/group4/group4-fullchain.pem; do
+            [ -f "$f" ] || continue
+            end=$(openssl x509 -in "$f" -noout -enddate 2>/dev/null | cut -d= -f2); dl=$(( ($(date -d "$end" +%s) - $(date +%s)) / 86400 ))
+            if [ "$dl" -gt 30 ]; then ck OK "certificate" "$(openssl x509 -in "$f" -noout -subject 2>/dev/null | sed 's/^subject= *//'), until $end ($dl days)"
+            else ck WARN "certificate" "expires in $dl days ($end)"; fi
+            break
+        done
+        x=$(curl -s -o /dev/null -m 8 -w '%{http_code}' http://127.0.0.1/ 2>/dev/null)
+        if [ "$x" = 200 ]; then ck OK "web page over HTTP (local)" "200"; else ck FAIL "web page over HTTP (local)" "${x:-no answer}"; fi
+        x=$(curl -sk -o /dev/null -m 8 -w '%{http_code}' --resolve welcome.group4.umons:443:127.0.0.1 https://welcome.group4.umons/ 2>/dev/null)
+        if [ "$x" = 200 ]; then ck OK "web page over HTTPS (local)" "200"; else ck FAIL "web page over HTTPS (local)" "${x:-no answer}"; fi
+        x=$(postqueue -p 2>/dev/null | tail -1)
+        case "$x" in *empty*) ck OK "mail queue" "empty" ;; '') ck INFO "mail queue" "not readable" ;;
+            *) n=$(echo "$x" | grep -oE '[0-9]+ Request' | grep -oE '[0-9]+'); if [ "${n:-0}" -gt 20 ]; then ck WARN "mail queue" "$x"; else ck INFO "mail queue" "$x"; fi ;; esac
+        ck INFO "mail in the last 7 days" "delivered here $(journalctl -t postfix/virtual -t postfix/lmtp --since -7d --no-pager 2>/dev/null | grep -c 'status=sent'), sent out $(journalctl -t postfix/smtp --since -7d --no-pager 2>/dev/null | grep -c 'status=sent'), refused $(journalctl -t postfix/smtpd --since -7d --no-pager 2>/dev/null | grep -c 'NOQUEUE: reject')"
+        if [ -f /var/log/suricata/fast.log ]; then
+            A=$(zcat -f /var/log/suricata/fast.log* 2>/dev/null | awk '{d=substr($1,7,4) substr($1,1,2) substr($1,4,2); if (d>="20261125") print}')
+            ck INFO "Suricata alerts since 11-25" "$(echo "$A" | grep -c .); most frequent signatures and sources:"
+            echo "$A" | sed -nE 's/.*\[\*\*\] \[[0-9:]+\] (.*) \[\*\*\].*/\1/p' | sort | uniq -c | sort -rn | head -5 | sed 's/^/          /'
+            echo "$A" | grep -oE '\{[A-Z]+\} [0-9.]+' | awk '{print $2}' | sort | uniq -c | sort -rn | head -5 | sed 's/^/          source /'
+        fi
+        echo "-- customer data: was it read by the attacker? (mailboxes, database, passwords of the database)"
+        cust_data > "$W/cust"; cat "$W/cust"
+        if grep -q '^   WARN' "$W/cust"; then
+            echo "   => customer data: SIGNS TO CHECK (lines WARN above)."
+        else
+            echo "   => customer data: no sign that mailboxes or database were read by the attacker. Limits: ice ran as root, and root"
+            echo "      reads without sudo leave no log line; the access time of a file changes at most once a day (relatime)."
+        fi
+        ;;
+    ns1)
+        echo "-- services of ns1"
+        svc named
+        ports_expect 53
+        if named-checkconf -z >/dev/null 2>&1; then ck OK "BIND configuration and zones" "valid (named-checkconf -z)"
+        else ck FAIL "BIND configuration" "$(named-checkconf -z 2>&1 | grep -v 'loaded serial' | head -2 | tr '\n' ' ')"; fi
+        x=$(dig +short @127.0.0.1 welcome.group4.umons 2>/dev/null | tr '\n' ' '); if [ -n "$x" ]; then ck OK "our name welcome.group4.umons" "$x"; else ck FAIL "our name welcome.group4.umons" "no answer"; fi
+        ck INFO "MX of group4.umons" "$(dig +short @127.0.0.1 group4.umons MX 2>/dev/null | tr '\n' ' ')"
+        x=$(dig +short @127.0.0.1 welcome.group7.umons 2>/dev/null | tr '\n' ' '); if [ -n "$x" ]; then ck OK "names of the other groups" "welcome.group7.umons -> $x"; else ck WARN "names of the other groups" "welcome.group7.umons not resolved"; fi
+        x=$(grep -n 'validate-except' /etc/bind/named.conf.options 2>/dev/null | tr '\n' ' '); ck INFO "DNSSEC exception validate-except" "${x:-not in named.conf.options}"
+        x=$(rndc nta -dump 2>/dev/null | grep . | tr '\n' ' '); ck INFO "temporary DNSSEC exceptions (rndc nta)" "${x:-none}"
+        ;;
+    siem)
+        echo "-- services of the SIEM"
+        svc wazuh-indexer wazuh-manager wazuh-dashboard filebeat
+        ports_expect 1514 1515 443 9200 55000
+        x=$(/var/ossec/bin/agent_control -l 2>/dev/null | grep -E '^ +ID:' | sed 's/^ *//' | tr '\n' ';'); ck INFO "Wazuh agents" "${x:-none yet}"
+        ;;
+    esac
+}
+totals() { echo "$(grep -c '^   OK ' "$1") OK, $(grep -c '^   WARN' "$1") WARN, $(grep -c '^   FAIL' "$1") FAIL, $(grep -c '^   INFO' "$1") INFO"; }
+compare_checks() {
+    awk 'NR==FNR { if ($0 ~ /^   (OK  |WARN|FAIL|INFO) /) b[substr($0,9,38)] = substr($0,4,4); next }
+         $0 ~ /^   (OK  |WARN|FAIL|INFO) / { k = substr($0,9,38); a = substr($0,4,4)
+             if ((k in b) && b[k] != a && a != "INFO") { printf "   %-38s %s -> %s\n", k, b[k], a; n++ } }
+         END { if (!n) print "   no change" }' "$1" "$2"
+}
+
 # ---------- 0. which machine, who is running it, snapshot
 H=$(hostname)
 MACS=$(ip -br link 2>/dev/null | awk '$1!="lo" {print tolower($3)}')
@@ -266,6 +497,10 @@ CRONPROGS=$(grep -hE "$KP" /etc/crontab /var/spool/cron/crontabs/* 2>/dev/null |
 state_full
 counters > "$W/before"
 res "state before" "saved (table at the end)"
+step "complete check of $PROFILE BEFORE the cleaning (read-only, about a minute)"
+full_check | tee "$W/check_before"
+echo "   Totals before: $(totals "$W/check_before")"
+res "complete check before" "$(totals "$W/check_before")"
 
 # ---------- 2. mother
 step "lock the account mother"
@@ -635,6 +870,13 @@ echo "   command again: every step must say 'nothing to do'. Then the other mach
 echo "   Way back: PVE snapshot pre-disinfection; copies of the changed files in $B; files of the attack in $Q (MANIFEST)."
 [ -s "$Q/MANIFEST" ] && echo "   MANIFEST sha256: $(sha256sum "$Q/MANIFEST" | cut -c1-16)..."
 
+step "complete check of $PROFILE AFTER the cleaning (read-only)"
+full_check | tee "$W/check"
+echo "   Totals after: $(totals "$W/check")   (before: $(totals "$W/check_before"))"
+echo
+echo "== Complete check: what changed from before to after"
+compare_checks "$W/check_before" "$W/check" | tee "$W/check_changes"
+
 # summary for the user (no passwords, no content of the attacker's files)
 {
     echo "Disinfection of $PROFILE ($H) on $DATE, run by $OP"
@@ -645,6 +887,13 @@ echo "   Way back: PVE snapshot pre-disinfection; copies of the changed files in
     echo
     echo "Result of each step:"
     cat "$W/results"
+    echo
+    echo "Complete check before: $(totals "$W/check_before"); after: $(totals "$W/check")"
+    echo "What changed:"
+    cat "$W/check_changes"
+    echo
+    echo "Complete check after the cleaning (read-only):"
+    cat "$W/check"
     echo
     echo "Session log (root only): $LOG"
     echo "Quarantine: $Q ; backups: $B"
