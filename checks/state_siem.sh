@@ -20,6 +20,8 @@ PROFILE=siem
 set -u
 [ "$(id -u)" = 0 ] || { echo "Run it as root: sudo sh $0"; exit 1; }
 umask 077
+# outputs in English whatever the language of the VM (chage, passwd, ps are read by the script)
+LC_ALL=C; LANG=C; export LC_ALL LANG
 DATE=${DISINFECT_DATE:-$(date +%F_%H%M%S)}
 
 # ---------- record the whole session (questions, answers, outputs) with script(1)
@@ -49,8 +51,8 @@ case "$PROFILE" in
              P_SEEN="ice (5 cron lines, ice2.py since 11-04), renicer 2, resizer 2, aptusr, key walid, sshd_config 0 bytes; sender = test user of the mail (kept)" ;;
     test2)   P_IP=10.4.255.20; P_MAC=bc:24:11:cd:27:c1
              P_SEEN="ice 2 copies, 3 cron lines of ice, renicer 2, resizer 2, regreat 6 (poweroff at :42), aptusr, key walid, sshd_config of the attacker (3425 bytes); receiver = test user of the mail (kept)" ;;
-    siem)    P_IP=10.4.1.12; P_MAC=bc:24:11:08:d2:52
-             P_SEEN="(12-04) no ice and no backdoor; mother (uid 800, sudo) with 90 SSH logins in 14 days; SSH on with passwords" ;;
+    siem)    P_IP=10.4.1.5; P_MAC=bc:24:11:08:d2:52
+             P_SEEN="(12-04) no ice and no backdoor; mother (uid 800, sudo) with 90 SSH logins in 14 days; SSH on with passwords; static 10.4.1.5 since 12-05" ;;
     employee) P_SEEN="never checked (Employee, LAN): if it comes from a course template it may have mother and ice like test" ;;
     *)       echo "Unknown PROFILE '$PROFILE'."; exit 1 ;;
 esac
