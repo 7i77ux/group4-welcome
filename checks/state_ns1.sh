@@ -838,26 +838,40 @@ NTPSRV=10.4.255.254
 TSD=/etc/systemd/timesyncd.conf.d/group4.conf
 NS=$(timedatectl show -p NTPSynchronized --value 2>/dev/null)
 echo "   Now: $(date '+%F %T %Z') (UTC $(date -u '+%T')); NTP service: $(timedatectl show -p NTP --value 2>/dev/null); synchronised: ${NS:-unknown}; server: $(timedatectl show-timesync -p ServerName --value 2>/dev/null)"
-if [ "$NS" = yes ] && grep -qs "^NTP=$NTPSRV" "$TSD"; then
+if [ "$NS" = yes ] && { grep -qs "^NTP=$NTPSRV" "$TSD" || grep -qs "^server $NTPSRV" /etc/chrony/sources.d/group4.sources; }; then
     res "clock" "nothing to do (synchronised with $NTPSRV)"
 else
     why "the clock is not synchronised with the other machines (on 2026-12-05 the SIEM was about 18 minutes behind). The times of logs and alerts must match, otherwise an attack cannot be rebuilt and the SIEM shows events at wrong times (W28). NTP to the Internet is blocked in the course network; the course gateway $NTPSRV answers NTP (measured on 2026-11-12: about 16 s behind real time), so every machine uses it: the same time everywhere."
-    printf '   Commands: %s\n' "printf '[Time]\\nNTP=$NTPSRV\\nRootDistanceMaxSec=30\\n' > $TSD; timedatectl set-ntp true; systemctl restart systemd-timesyncd"
+    if systemctl cat chrony.service >/dev/null 2>&1; then
+        TS=chrony; CHS=/etc/chrony/sources.d/group4.sources
+        printf '   Commands (chrony, the time service of this system): %s\n' "printf 'server $NTPSRV iburst prefer\\n' > $CHS; systemctl restart chrony"
+    else
+        TS=timesyncd
+        printf '   Commands (systemd-timesyncd): %s\n' "printf '[Time]\\nNTP=$NTPSRV\\nRootDistanceMaxSec=30\\n' > $TSD; systemctl daemon-reload; timedatectl set-ntp true; systemctl restart systemd-timesyncd"
+    fi
     if ask "Synchronise the clock with $NTPSRV now?"; then
-        if ! systemctl cat systemd-timesyncd.service >/dev/null 2>&1; then
-            run "DEBIAN_FRONTEND=noninteractive apt-get install -y -q systemd-timesyncd"
+        if [ "$TS" = chrony ]; then
+            mkdir -p /etc/chrony/sources.d
+            [ -f "$CHS" ] && cp -a "$CHS" "$B/$(flat "$CHS")"
+            grep -qs '^sourcedir /etc/chrony/sources.d' /etc/chrony/chrony.conf || echo "   WARNING: /etc/chrony/chrony.conf does not read /etc/chrony/sources.d: the new server may be ignored."
+            run "printf '# Group 4, 2026-12-05: same time server on every machine (W28)\nserver $NTPSRV iburst prefer\n' > $CHS && chmod 644 $CHS"
+            run "systemctl restart chrony"
+        else
+            if ! systemctl cat systemd-timesyncd.service >/dev/null 2>&1; then
+                run "DEBIAN_FRONTEND=noninteractive apt-get install -y -q systemd-timesyncd"
+            fi
+            [ -f "$TSD" ] && cp -a "$TSD" "$B/$(flat "$TSD")"
+            mkdir -p /etc/systemd/timesyncd.conf.d
+            run "printf '# Group 4, 2026-12-05: same time server on every machine (W28)\n[Time]\nNTP=$NTPSRV\nRootDistanceMaxSec=30\n' > $TSD && chmod 644 $TSD"
+            run "systemctl daemon-reload; systemctl restart systemd-timedated 2>/dev/null; timedatectl set-ntp true; systemctl enable systemd-timesyncd 2>/dev/null; systemctl restart systemd-timesyncd"
         fi
-        [ -f "$TSD" ] && cp -a "$TSD" "$B/$(flat "$TSD")"
-        mkdir -p /etc/systemd/timesyncd.conf.d
-        run "printf '# Group 4, 2026-12-05: same time server on every machine (W28)\n[Time]\nNTP=$NTPSRV\nRootDistanceMaxSec=30\n' > $TSD && chmod 644 $TSD"
-        run "timedatectl set-ntp true; systemctl restart systemd-timesyncd"
         i=0
         while [ $i -lt 40 ] && [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" != yes ]; do sleep 2; i=$((i + 2)); done
         if [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = yes ]; then
-            res "clock" "done: synchronised with $NTPSRV, now $(date '+%F %T')"
+            res "clock" "done: synchronised with $NTPSRV ($TS), now $(date '+%F %T')"
         else
-            timedatectl timesync-status 2>/dev/null | tail -n 8 | sed 's/^/     /'
-            res "clock" "NOT synchronised after 40 s (see above; the server $NTPSRV may not answer from here)"
+            if [ "$TS" = chrony ]; then chronyc sources 2>/dev/null | tail -n 4 | sed 's/^/     /'; else timedatectl timesync-status 2>/dev/null | tail -n 8 | sed 's/^/     /'; fi
+            res "clock" "NOT synchronised after 40 s ($TS; see above: the server $NTPSRV may not answer from here)"
         fi
     else
         res "clock" "skipped (N)"
