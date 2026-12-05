@@ -131,7 +131,12 @@ sshd_desc() {
     if [ -f "$DEF" ] && cmp -s "$f" "$DEF"; then echo "$(stat -c %s "$f") bytes, same as the Debian default"
     else echo "$(stat -c %s "$f") bytes of $(stat -c %y "$f" | cut -d. -f1), NOT the default"; fi
 }
-prl() { x=$(sshd -T 2>/dev/null | awk '$1=="permitrootlogin" {print $2}'); echo "${x:-?}"; }
+ssh_off() { ! sshd -T >/dev/null 2>&1 && ! ss -Htln 2>/dev/null | awk '{print $4}' | grep -qE '[:.]22$'; }
+prl() {
+    x=$(sshd -T 2>/dev/null | awk '$1=="permitrootlogin" {print $2}')
+    [ -z "$x" ] && ssh_off && x="no (SSH off)"
+    echo "${x:-?}"
+}
 unknown_programs() {
     find /usr/bin /usr/sbin /usr/local/bin /usr/local/sbin -type f -newermt 2026-10-23 -print0 2>/dev/null \
         | xargs -0 -r dpkg -S 2>&1 >/dev/null | sed -n 's/.*matching pattern //p' | sort -u \
@@ -332,9 +337,15 @@ full_check() {
             [ "$(passwd -S "$u" 2>/dev/null | awk '{print $2}')" = P ] && printf '%s ' "$u"
         done)
     ck INFO "accounts that can log in" "${x:-none}"
-    x=$(prl); if [ "$x" = no ]; then ck OK "SSH: root login" "refused"; else ck WARN "SSH: root login" "$x"; fi
-    x=$(sshd -T 2>/dev/null | awk '$1=="usepam" {print $2}'); if [ "$x" = yes ]; then ck OK "SSH: PAM" "yes"; else ck WARN "SSH: PAM" "${x:-?}"; fi
-    ck INFO "SSH: password logins" "$(sshd -T 2>/dev/null | awk '$1=="passwordauthentication" {print $2}')"
+    if ssh_off; then
+        ck OK "SSH: root login" "refused: SSH is off (nothing listening on 22)"
+        ck OK "SSH: PAM" "not used: SSH is off"
+        ck INFO "SSH: password logins" "none: SSH is off"
+    else
+        x=$(prl); if [ "$x" = no ]; then ck OK "SSH: root login" "refused"; else ck WARN "SSH: root login" "$x"; fi
+        x=$(sshd -T 2>/dev/null | awk '$1=="usepam" {print $2}'); if [ "$x" = yes ]; then ck OK "SSH: PAM" "yes"; else ck WARN "SSH: PAM" "${x:-?}"; fi
+        ck INFO "SSH: password logins" "$(sshd -T 2>/dev/null | awk '$1=="passwordauthentication" {print $2}')"
+    fi
     x=$(journalctl -u ssh --since -7d --no-pager 2>/dev/null | grep -oE 'Accepted [a-z-]+ for [^ ]+ from [0-9a-f.:]+' | awk '{print $4"@"$6}' | sort | uniq -c | awk '{print $2" ("$1")"}' | tr '\n' ' ')
     ck INFO "SSH logins, 7 days (user@source)" "${x:-none}"
     ck INFO "SSH refused or failed, 7 days" "$(journalctl -u ssh --since -7d --no-pager 2>/dev/null | grep -cE 'Failed password|Invalid user|not allowed|expired')"
@@ -785,7 +796,7 @@ else
         res "sshd_config" "skipped (N)"
     fi
 fi
-if [ "$(prl)" = no ]; then
+if case "$(prl)" in no*) true ;; *) false ;; esac; then
     res "PermitRootLogin no" "nothing to do (already no)"
 elif ! grep -qiE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/' /etc/ssh/sshd_config; then
     res "PermitRootLogin no" "NOT DONE: this sshd_config does not read /etc/ssh/sshd_config.d (put back the Debian file first)"
@@ -801,18 +812,55 @@ elif [ ! -f "$DROPIN" ]; then
     fi
 fi
 if [ "$CHANGED" = yes ]; then
+    [ -d /run/sshd ] || mkdir -p -m 0755 /run/sshd
     if run "sshd -t"; then
         UNIT=ssh; systemctl cat ssh.service >/dev/null 2>&1 || UNIT=sshd
+        if ! systemctl is-active --quiet "$UNIT" && ! systemctl is-active --quiet ssh.socket; then
+            res "SSH restarted" "not needed: SSH is off, the new configuration is used when it is turned on"
+        else
         run "systemctl restart $UNIT"
         sleep 1
         if systemctl is-active --quiet "$UNIT" || systemctl is-active --quiet ssh.socket; then res "SSH restarted" "done: $(sshd -T 2>/dev/null | grep -E '^(permitrootlogin|usepam) ' | tr '\n' ' ')"
         else res "SSH restarted" "FAILED: $UNIT not active (use the console; backup in $B)"; fi
+        fi
         [ -f "$DROPIN" ] && { [ "$(prl)" = no ] && res "root over SSH" "refused (permitrootlogin no)" || res "root over SSH" "FAILED: still $(prl)"; }
     else
         echo "   The new configuration is not valid: putting back the previous one, SSH not restarted."
         [ -f "$B/sshd_config" ] && cp -a "$B/sshd_config" /etc/ssh/sshd_config
         rm -f "$DROPIN"
         res "SSH configuration" "FAILED: sshd -t not OK, previous files put back"
+    fi
+fi
+
+# ---------- clock: the same time server on every machine (weakness W28)
+step "clock: time synchronisation (NTP)"
+NTPSRV=10.4.255.254
+TSD=/etc/systemd/timesyncd.conf.d/group4.conf
+NS=$(timedatectl show -p NTPSynchronized --value 2>/dev/null)
+echo "   Now: $(date '+%F %T %Z') (UTC $(date -u '+%T')); NTP service: $(timedatectl show -p NTP --value 2>/dev/null); synchronised: ${NS:-unknown}; server: $(timedatectl show-timesync -p ServerName --value 2>/dev/null)"
+if [ "$NS" = yes ] && grep -qs "^NTP=$NTPSRV" "$TSD"; then
+    res "clock" "nothing to do (synchronised with $NTPSRV)"
+else
+    why "the clock is not synchronised with the other machines (on 2026-12-05 the SIEM was about 18 minutes behind). The times of logs and alerts must match, otherwise an attack cannot be rebuilt and the SIEM shows events at wrong times (W28). NTP to the Internet is blocked in the course network; the course gateway $NTPSRV answers NTP (measured on 2026-11-12: about 16 s behind real time), so every machine uses it: the same time everywhere."
+    printf '   Commands: %s\n' "printf '[Time]\\nNTP=$NTPSRV\\nRootDistanceMaxSec=30\\n' > $TSD; timedatectl set-ntp true; systemctl restart systemd-timesyncd"
+    if ask "Synchronise the clock with $NTPSRV now?"; then
+        if ! systemctl cat systemd-timesyncd.service >/dev/null 2>&1; then
+            run "DEBIAN_FRONTEND=noninteractive apt-get install -y -q systemd-timesyncd"
+        fi
+        [ -f "$TSD" ] && cp -a "$TSD" "$B/$(flat "$TSD")"
+        mkdir -p /etc/systemd/timesyncd.conf.d
+        run "printf '# Group 4, 2026-12-05: same time server on every machine (W28)\n[Time]\nNTP=$NTPSRV\nRootDistanceMaxSec=30\n' > $TSD && chmod 644 $TSD"
+        run "timedatectl set-ntp true; systemctl restart systemd-timesyncd"
+        i=0
+        while [ $i -lt 40 ] && [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" != yes ]; do sleep 2; i=$((i + 2)); done
+        if [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = yes ]; then
+            res "clock" "done: synchronised with $NTPSRV, now $(date '+%F %T')"
+        else
+            timedatectl timesync-status 2>/dev/null | tail -n 8 | sed 's/^/     /'
+            res "clock" "NOT synchronised after 40 s (see above; the server $NTPSRV may not answer from here)"
+        fi
+    else
+        res "clock" "skipped (N)"
     fi
 fi
 
