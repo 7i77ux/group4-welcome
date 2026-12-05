@@ -914,6 +914,162 @@ if [ "$PROFILE" = siem ]; then
     fi
 fi
 
+# ---------- SIEM only: read-only check of pfSense from here (web configurator, Diagnostics > Command Prompt)
+if [ "$PROFILE" = siem ]; then
+    step "SIEM only: read-only check of pfSense (VM 406) from here"
+    PF=https://10.4.1.1; PFH=02ff4f1a; PFS=$W/state_pfsense.sh; J=$W/pf.cookies
+    PFURL=https://raw.githubusercontent.com/7i77ux/group4-welcome/main/checks/state_pfsense.sh
+    PFXURL=https://raw.githubusercontent.com/7i77ux/group4-welcome/main/checks/pf_fix.php; PFXH=35e9778c
+    why "pfSense cannot resolve Internet names (its own downloads fail), and its console has no copy and paste. This machine downloads checks/state_pfsense.sh, checks its fingerprint, logs in to the web configurator of pfSense as admin, uploads it with Diagnostics > Command Prompt > Upload File, checks the fingerprint again on pfSense, runs it and shows the result; then it offers the fixes one at a time (copy of the configuration, rule against the DMZ, password of admin), each asked first. The check only reads; the password is not shown and not saved."
+    if ask "Check pfSense now, then fix it step by step (it asks the password of admin of pfSense)?"; then
+        pcurl() { curl -sk -m 120 -c "$J" -b "$J" -e "$PF/" "$@"; }
+        tok() { sed -n -e "s/.*name=['\"]__csrf_magic['\"] *value=\"\([^\"]*\)\".*/\1/p" -e 's/.*csrfMagicToken *= *"\([^"]*\)".*/\1/p' | head -n 1; }
+        unhtml() { sed -e 's/&lt;/</g' -e 's/&gt;/>/g' -e 's/&quot;/"/g' -e "s/&#0*39;/'/g" -e 's/&amp;/\&/g'; }
+        exe() {
+            pcurl --data-urlencode "__csrf_magic=$TK" --data-urlencode "txtCommand=$1" --data-urlencode "submit=EXEC" "$PF/diag_command.php" > "$W/pf.html"
+            awk '/Shell Output/ {f=1} f' "$W/pf.html" | sed -n '/<pre/,/<\/pre>/p' | sed -e 's/.*<pre[^>]*>//' -e 's#</pre>.*##' | unhtml
+        }
+        pf_fallback() {
+            FB=$DESK/pfsense-command-$DATE.txt
+            {
+                echo "If the check of pfSense from the SIEM did not work: copy the line below (one line), then in the web configurator of pfSense"
+                echo "Diagnostics > Command Prompt > Execute Shell Command: paste it and press Execute (it waits up to 3 minutes)."
+                echo
+                printf '%s\n' 'cd /tmp; I=$(drill raw.githubusercontent.com @10.4.255.254 2>/dev/null | awk '"'"'$4=="A" {print $5; exit}'"'"'); curl -sS --resolve raw.githubusercontent.com:443:${I:-185.199.108.133} -o state_pfsense.sh https://raw.githubusercontent.com/7i77ux/group4-welcome/main/checks/state_pfsense.sh 2>&1; H=$(sha256 -q state_pfsense.sh); case $H in '"$PFH"'*) echo "fingerprint OK: $H" ;; *) echo "WRONG FINGERPRINT ($H): stopped"; exit 1 ;; esac; sh state_pfsense.sh > pf.txt 2>&1 & n=0; while [ $n -lt 180 ] && ! grep -q "^== End" pf.txt 2>/dev/null; do sleep 5; n=$((n+5)); done; cat pf.txt'
+            } > "$FB"
+            [ "$DESK" != /root ] && chown "$U" "$FB" 2>/dev/null
+            echo "   The line to paste by hand is in $FB (open it with a double click and copy it)."
+        }
+        pf_fixes() {
+            echo
+            echo "   == Changes on pfSense, one at a time (each one goes into its Config History and can be restored from there)"
+            if ! ask "Did you take the PVE snapshot of pfSense (VM 406)?"; then
+                echo "   No changes without the snapshot: Proxmox > VM 406 > Snapshots > Take Snapshot, then run this command again."
+                res "pfSense changes" "not made (no snapshot)"; return
+            fi
+            why "a copy of the whole configuration of pfSense before changing it, kept on this SIEM in $B (root only: it holds the password hashes of pfSense)."
+            if ask "Save a copy of the pfSense configuration here?"; then
+                PFB=$B/pfsense-config-$DATE.xml
+                pcurl --data-urlencode "__csrf_magic=$TK" --data-urlencode "dlPath=/cf/conf/config.xml" --data-urlencode "submit=DOWNLOAD" -o "$PFB" "$PF/diag_command.php"
+                h1=$(sha256sum "$PFB" 2>/dev/null | cut -d' ' -f1); h2=$(exe "sha256 -q /cf/conf/config.xml" | head -n 1)
+                if [ -n "$h1" ] && [ "$h1" = "$h2" ]; then chmod 600 "$PFB"; res "pfSense: copy of the configuration" "done: $PFB ($(wc -c < "$PFB") bytes, same sha256 as on pfSense)"
+                else res "pfSense: copy of the configuration" "FAILED (sha256 here ${h1:-none}, on pfSense ${h2:-none})"; fi
+            else
+                res "pfSense: copy of the configuration" "skipped (N)"
+            fi
+            PFX=$W/pf_fix.php
+            if ! curl -sSf -m 30 -o "$PFX" "$PFXURL" || [ "$(sha256sum "$PFX" | cut -c1-8)" != "$PFXH" ]; then
+                res "pfSense changes" "FAILED: checks/pf_fix.php not downloaded or wrong fingerprint (expected $PFXH)"; return
+            fi
+            pcurl -F "__csrf_magic=$TK" -F "ulfile=@$PFX;filename=pf_fix.php" -F "submit=UPLOAD" "$PF/diag_command.php" > "$W/pf.html"
+            x=$(exe "sha256 -q /tmp/pf_fix.php" | head -n 1)
+            case "$x" in
+                "$PFXH"*) echo "   pf_fix.php uploaded to pfSense, fingerprint $(echo "$x" | cut -c1-16)... = expected $PFXH" ;;
+                *) res "pfSense changes" "FAILED: pf_fix.php not on pfSense or wrong fingerprint (${x:-none})"; return ;;
+            esac
+            echo "   DMZ rules now (first 5: action, protocol, source -> destination port, description):"
+            exe "php /tmp/pf_fix.php show" | sed 's/^/     /'
+            why "welcome and ns1 (DMZ) were controlled by the attacker until today, and from the DMZ the web configurator of pfSense (10.4.2.1, ports 80 and 443) can be reached: with the weak password of admin (W36) that means the whole firewall. The new rule blocks only TCP 80-443 from the DMZ to pfSense itself; the web configurator stays reachable from the LAN (anti-lockout rule); DNS, mail and web of the DMZ do not use those ports of pfSense."
+            if ask "Add the rule 'block DMZ -> This Firewall TCP 80-443' at the top of the DMZ rules?"; then
+                x=$(exe "php /tmp/pf_fix.php rule")
+                echo "$x" | sed 's/^/     /'
+                n=$(exe "pfctl -sr | grep -c 'USER_RULE: Group 4: DMZ may not reach'" | head -n 1)
+                if [ "${n:-0}" -ge 1 ] 2>/dev/null; then res "pfSense: DMZ -> web configurator" "blocked (rule loaded in pf)"
+                else res "pfSense: DMZ -> web configurator" "FAILED: rule not loaded in pf (${x:-no answer})"; fi
+                echo "   DMZ rules after:"
+                exe "php /tmp/pf_fix.php show" | sed 's/^/     /'
+            else
+                res "pfSense: DMZ -> web configurator" "skipped (N)"
+            fi
+            why "the password of admin is weak and was written in clear in NOTES.md and in the chat (W36): whoever knows it controls the firewall of all our VMs. You choose the new one (at least 12 characters); it travels only inside the HTTPS connection to pfSense, it is not shown and not saved here. Then write it in NOTES.md only and tell Fabio."
+            if ask "Change the password of admin of pfSense now?"; then
+                stty -echo 2>/dev/null; printf '   >> New password of admin (at least 12 characters, not shown): '; read -r P1 || P1=; echo
+                printf '   >> The same again (not shown): '; read -r P2 || P2=; stty echo 2>/dev/null; echo
+                if [ "$P1" != "$P2" ] || [ ${#P1} -lt 12 ]; then
+                    res "pfSense: password of admin" "NOT changed (the two do not match, or shorter than 12 characters)"
+                else
+                    ( umask 077; printf '%s\n' "$P1" > "$W/pf_newpw" )
+                    pcurl -F "__csrf_magic=$TK" -F "ulfile=@$W/pf_newpw;filename=pf_newpw" -F "submit=UPLOAD" "$PF/diag_command.php" > "$W/pf.html"
+                    rm -f "$W/pf_newpw"
+                    x=$(exe "php /tmp/pf_fix.php password" | head -n 1)
+                    echo "     $x"
+                    pcurl -o /dev/null "$PF/index.php?logout"; rm -f "$J"
+                    TK=$(pcurl "$PF/" | tok)
+                    pcurl -o /dev/null --data-urlencode "__csrf_magic=$TK" --data-urlencode "usernamefld=admin" --data-urlencode "passwordfld=$P1" --data-urlencode "login=Sign In" "$PF/"
+                    pcurl "$PF/diag_command.php" > "$W/pf.html"
+                    if [ "$x" = "PASSWORD CHANGED" ] && ! grep -q 'usernamefld' "$W/pf.html"; then
+                        TK=$(tok < "$W/pf.html")
+                        res "pfSense: password of admin" "changed, new login with it OK: write it in NOTES.md only"
+                    else
+                        res "pfSense: password of admin" "FAILED or not verified (${x:-no answer}): the old one may still be valid"
+                    fi
+                fi
+                P1=; P2=
+            else
+                res "pfSense: password of admin" "skipped (N)"
+            fi
+            exe "rm -f /tmp/pf_fix.php /tmp/state_pfsense.sh" > /dev/null
+            printf '   Check from the console of welcome (DMZ): %s   (expected 000: blocked)\n' "curl -sk -m 5 -o /dev/null -w '%{http_code}\n' https://10.4.2.1/"
+        }
+        PFOK=no
+        if ! curl -sSf -m 30 -o "$PFS" "$PFURL"; then
+            res "pfSense check" "FAILED: download of state_pfsense.sh from GitHub"
+        elif [ "$(sha256sum "$PFS" | cut -c1-8)" != "$PFH" ]; then
+            res "pfSense check" "FAILED: wrong fingerprint of state_pfsense.sh ($(sha256sum "$PFS" | cut -c1-8), expected $PFH): stopped"
+        else
+            echo "   state_pfsense.sh downloaded, fingerprint $(sha256sum "$PFS" | cut -c1-16)... = expected $PFH"
+            stty -echo 2>/dev/null; printf '   >> Password of admin of pfSense (not shown, not saved): '
+            read -r PW || PW=; stty echo 2>/dev/null; echo
+            TK=$(pcurl "$PF/" | tok)
+            if [ -z "$TK" ]; then
+                res "pfSense check" "FAILED: no answer from the web configurator $PF"
+            else
+                pcurl -o /dev/null --data-urlencode "__csrf_magic=$TK" --data-urlencode "usernamefld=admin" --data-urlencode "passwordfld=$PW" --data-urlencode "login=Sign In" "$PF/"
+                PW=
+                pcurl "$PF/diag_command.php" > "$W/pf.html"
+                if grep -q 'usernamefld' "$W/pf.html"; then
+                    res "pfSense check" "FAILED: login refused (wrong password?)"
+                else
+                    TK=$(tok < "$W/pf.html")
+                    pcurl -F "__csrf_magic=$TK" -F "ulfile=@$PFS;filename=state_pfsense.sh" -F "submit=UPLOAD" "$PF/diag_command.php" > "$W/pf.html"
+                    if ! grep -q 'state_pfsense.sh' "$W/pf.html"; then
+                        res "pfSense check" "FAILED: upload refused by the web configurator"
+                    else
+                        x=$(exe "sha256 -q /tmp/state_pfsense.sh")
+                        case "$x" in
+                            "$PFH"*)
+                                echo "   uploaded to pfSense, fingerprint there: $(echo "$x" | cut -c1-16)... = expected $PFH"
+                                exe "nohup sh /tmp/state_pfsense.sh > /tmp/pf.txt 2>&1 &" > /dev/null
+                                echo "   running on pfSense, waiting for the result (up to 4 minutes)..."
+                                i=0; OUT=
+                                while [ $i -lt 240 ]; do
+                                    sleep 10; i=$((i + 10))
+                                    OUT=$(exe "cat /tmp/pf.txt")
+                                    echo "$OUT" | grep -q '^== End' && break
+                                done
+                                PFR=$DESK/pfsense-$DATE.txt
+                                printf '%s\n' "$OUT" > "$PFR"; [ "$DESK" != /root ] && chown "$U" "$PFR" 2>/dev/null
+                                echo
+                                printf '%s\n' "$OUT" | sed 's/^/   | /'
+                                echo
+                                if echo "$OUT" | grep -q '^== End'; then PFOK=yes; res "pfSense check" "done: result above and in $PFR"
+                                else res "pfSense check" "INCOMPLETE after 4 minutes: what arrived is in $PFR"; fi
+                                ;;
+                            *) res "pfSense check" "FAILED: fingerprint on pfSense not as expected (${x:-no answer})" ;;
+                        esac
+                    fi
+                fi
+                [ "$PFOK" = yes ] && pf_fixes
+                pcurl -o /dev/null "$PF/index.php?logout"
+            fi
+        fi
+        [ "$PFOK" = yes ] || pf_fallback
+        rm -f "$J"
+    else
+        res "pfSense check" "skipped (N)"
+    fi
+fi
+
 # ---------- 10. state after, comparison
 step "state after (read-only)"
 UNKNOWN=$(unknown_programs | tr '\n' ' ')
