@@ -5,7 +5,7 @@ Source of the welcome page of Group 4 (http://welcome.group4.umons) and the scri
 - `index.md`: the page, written in Markdown
 - `deploy.sh`: publishes the page with nginx on welcome and keeps it always on
 - `action.sh`: menu of the activities of the VM where it runs
-- `checks/`: read-only checks (see `checks/README.md`)
+- `checks/`: read-only checks (see `checks/README.md`), except `state_<machine>.sh`: disinfection after the incident of 2026-12-02, it changes the VM and asks before each step
 - `fixes/`: scripts that change a VM, one fix at a time, with confirmation (see `fixes/README.md`)
 - `certs/`: public files of the course certificate: chain of the course CA, our request (`group4.csr`), our signed certificate when it arrives. The private key never leaves welcome
 - `docs/new-4.3.md`: virtual mailboxes on welcome (plan of Fabio and its review)
