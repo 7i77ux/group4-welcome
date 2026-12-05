@@ -694,7 +694,7 @@ for u in $NEWUSERS; do
     case "$sh_" in */nologin|*/false|*/sync|'') continue ;; esac
     locked "$u" && continue
     note=""
-    case "$u" in sender|receiver) note=" (test user of the mail, created 11-10 before the infection, without sudo: probably ours, ask Fabio)" ;; esac
+    case "$u" in sender|receiver) note=" (test user of the mail: sender on test and receiver on test-2 were created on 2026-11-10 at 08:53:54 and 08:54:02, 8 s apart, without sudo; probably ours, ask Fabio)" ;; esac
     echo "   Account created since 11-01 with a shell: $u: $(acc "$u")$note"
     if ask "Lock $u (reversible: usermod -U -e '' $u)?"; then
         run "usermod -L -e 1 $u; pkill -KILL -u $u; true" && res "account $u" "locked"
@@ -836,6 +836,25 @@ fi
 step "clock: time synchronisation (NTP)"
 NTPSRV=10.4.255.254
 TSD=/etc/systemd/timesyncd.conf.d/group4.conf
+# chrony removed by an earlier version of this script (2026-12-05, it installed systemd-timesyncd): put it back as it was
+APTH=/var/log/apt/history.log
+if ! dpkg-query -W -f='${Status}' chrony 2>/dev/null | grep -q 'install ok installed' \
+   && grep -A4 'Commandline: apt-get install -y -q systemd-timesyncd' "$APTH" 2>/dev/null | grep -q 'Remove: .*chrony'; then
+    echo "   chrony, the time service of this system, was removed on $(grep -B1 'Commandline: apt-get install -y -q systemd-timesyncd' "$APTH" | sed -n 's/^Start-Date: *//p' | tail -n 1) by an earlier version of this script (it installed systemd-timesyncd)."
+    why "put the system back as it was: chrony is the time service chosen by this system. Installing it removes systemd-timesyncd again; its configuration in /etc/chrony was kept on the disk, so it comes back the same."
+    echo "   Commands: apt-get install -y chrony; rm $TSD (copy in $B)"
+    if ask "Put chrony back as it was?"; then
+        run "DEBIAN_FRONTEND=noninteractive apt-get install -y -q chrony"
+        if dpkg-query -W -f='${Status}' chrony 2>/dev/null | grep -q 'install ok installed'; then
+            [ -f "$TSD" ] && { cp -a "$TSD" "$B/$(flat "$TSD")"; rm -f "$TSD"; }
+            res "chrony" "put back as it was (systemd-timesyncd removed again, its file in $B)"
+        else
+            res "chrony" "FAILED: not installed, see above"
+        fi
+    else
+        res "chrony" "not put back (N)"
+    fi
+fi
 NS=$(timedatectl show -p NTPSynchronized --value 2>/dev/null)
 echo "   Now: $(date '+%F %T %Z') (UTC $(date -u '+%T')); NTP service: $(timedatectl show -p NTP --value 2>/dev/null); synchronised: ${NS:-unknown}; server: $(timedatectl show-timesync -p ServerName --value 2>/dev/null)"
 if [ "$NS" = yes ] && { grep -qs "^NTP=$NTPSRV" "$TSD" || grep -qs "^server $NTPSRV" /etc/chrony/sources.d/group4.sources; }; then
