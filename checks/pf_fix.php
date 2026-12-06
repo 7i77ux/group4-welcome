@@ -3,6 +3,7 @@
  * Group 4: changes on pfSense (2.7.2) asked by checks/state_siem.sh on the SIEM, one at a time, each confirmed there.
  * The SIEM uploads this file with Diagnostics > Command Prompt > Upload File and runs it with Execute Shell Command:
  *   php /tmp/pf_fix.php rule      block DMZ -> This Firewall, TCP 80-443 (the web configurator), at the top of the DMZ rules, once
+ *   php /tmp/pf_fix.php agents IP pass DMZ -> IP (the SIEM), TCP 1514-1515 only (Wazuh agents), at the top of the DMZ rules, once
  *   php /tmp/pf_fix.php password  new password of admin, read from /tmp/pf_newpw (the file is deleted at once)
  *   php /tmp/pf_fix.php show      the first rules of the DMZ as stored in the configuration
  * It uses the same functions as the pages Firewall > Rules and System > User Manager. Every change goes through
@@ -69,6 +70,52 @@ case 'rule':
 	echo "RULE ADDED on {$if}\n";
 	exit(0);
 
+case 'agents':
+	/* the Wazuh agents of the DMZ (welcome, ns1) enrol (1515) and send their events (1514) to the SIEM in the LAN;
+	   everything else from the DMZ to the LAN stays blocked */
+	$if = dmz_if();
+	$siem = $argv[2] ?? '';
+	$adescr = "Group 4: Wazuh agents from DMZ to SIEM";
+	if ($if === '' || !is_ipaddrv4($siem)) {
+		echo "NOT DONE: no DMZ interface, or no IPv4 address of the SIEM given\n";
+		exit(1);
+	}
+	$rules = config_get_path('filter/rule', []);
+	foreach ($rules as $r) {
+		if (($r['descr'] ?? '') === $adescr) {
+			echo "ALREADY PRESENT on {$if}\n";
+			exit(0);
+		}
+	}
+	$t = (int)microtime(true);
+	$used = array_column($rules, 'tracker');
+	while (in_array($t, $used)) {
+		$t++;   /* unique even right after the rule of the action 'rule' */
+	}
+	$new = array();
+	$new['tracker'] = $t;
+	$new['type'] = 'pass';
+	$new['interface'] = $if;
+	$new['ipprotocol'] = 'inet';
+	$new['protocol'] = 'tcp';
+	$new['statetype'] = 'keep state';
+	$new['source'] = array('network' => $if);
+	$new['destination'] = array('address' => $siem, 'port' => '1514-1515');
+	$new['descr'] = $adescr;
+	$new['created'] = make_config_revision_entry(null, $who);
+	array_splice($rules, 0, 0, array($new));
+	$seps = config_get_path('filter/separator/' . strtolower($if), []);
+	if (!empty($seps)) {
+		shift_separators($seps, -1);
+		config_set_path('filter/separator/' . strtolower($if), $seps);
+	}
+	config_set_path('filter/rule', $rules);
+	filter_rules_sort();
+	write_config("{$who}: pass {$if} (DMZ) -> {$siem} TCP 1514-1515 (Wazuh agents to the SIEM)");
+	filter_configure_sync();
+	echo "RULE ADDED on {$if}\n";
+	exit(0);
+
 case 'password':
 	$f = '/tmp/pf_newpw';
 	$pw = is_file($f) ? rtrim(file_get_contents($f), "\r\n") : '';
@@ -112,5 +159,5 @@ case 'show':
 	}
 	exit(0);
 }
-echo "usage: php pf_fix.php rule|password|show\n";
+echo "usage: php pf_fix.php rule|agents <address of the SIEM>|password|show\n";
 exit(2);
