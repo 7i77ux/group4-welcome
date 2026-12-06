@@ -559,6 +559,37 @@ else
     echo "   No earlier cleaning of this machine: only the things that are not ours are checked."
 fi
 n=$(ss -Htn 2>/dev/null | grep -c '10\.222\.0\.86'); [ "$n" -gt 0 ] && prob "connections to the server of ice: $n"
+
+echo "   -- regreat and power-offs (poweroff -f leaves no shutdown line in the log: the boots are counted instead)"
+x=$(find / -xdev -name 'regreat*' -not -path '/root/quarantine-*' -not -path '/root/evidence*' -not -path '/root/fixes-backup-*' -not -path '/proc/*' 2>/dev/null | tr '\n' ' ')
+[ -n "$x" ] && prob "reinfection: regreat found on the disk: $x"
+x=$(grep -rlsE 'poweroff|shutdown +-[hP]|halt +-p|systemctl +(poweroff|halt)' /etc/crontab /etc/cron.d /etc/cron.hourly /var/spool/cron /usr/local/bin /usr/local/sbin /tmp /var/tmp /dev/shm 2>/dev/null | grep -vE '/state_[a-z0-9]+\.sh$' | tr '\n' ' ')
+[ -n "$x" ] && prob "files that power the machine off, outside the packages: $x"
+for f in $UNKNOWN; do [ -f "$f" ] && grep -qsE 'poweroff|shutdown|halt' "$f" && prob "program not from a package that powers off: $f"; done
+x=$(find /etc/systemd/system /usr/local/lib/systemd -xdev -type f \( -name '*.timer' -o -name '*.service' \) 2>/dev/null | while read -r f; do dpkg -S "$f" >/dev/null 2>&1 || printf '%s ' "$f"; done)
+[ -n "$x" ] && note "systemd units not from a package: $x (check that they are ours)"
+x=$(systemctl list-timers --all --no-legend --no-pager 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i ~ /\.timer$/) print $i}' | while read -r t; do fp=$(systemctl show -p FragmentPath --value "$t" 2>/dev/null); [ -n "$fp" ] && ! dpkg -S "$fp" >/dev/null 2>&1 && printf '%s(%s) ' "$t" "$fp"; done)
+[ -n "$x" ] && prob "timers not from a package: $x"
+p "up since" "$(uptime -s)"
+BOOTS=$(journalctl --list-boots --no-pager 2>/dev/null | awk 'NF>=8 && $1 ~ /^-?[0-9]+$/ {print $3" "$4" "$5"|"$7" "$8" "$9}')
+echo "$BOOTS" | tail -n 5 | while IFS='|' read -r b e; do [ -n "$b" ] && echo "     boot from $b to $e"; done
+if [ -n "$REFT" ]; then
+    RS=$(date -d "$REFT" +%s); n=0; k=0; i=0
+    echo "$BOOTS" | grep . > "$W/boots"; L=$(grep -c . "$W/boots")
+    while IFS='|' read -r b e; do
+        i=$((i + 1))
+        bt=$(date -d "$(echo "$b" | awk '{print $2" "$3}')" +%s 2>/dev/null) || continue
+        et=$(date -d "$(echo "$e" | awk '{print $2" "$3}')" +%s 2>/dev/null) || et=0
+        [ "$bt" -gt "$RS" ] && n=$((n + 1))
+        if [ "$i" -lt "$L" ] && [ "$et" -gt "$RS" ]; then
+            case "$(echo "$e" | awk '{print $3}' | cut -d: -f2)" in 42|43) k=$((k + 1)) ;; esac
+        fi
+    done < "$W/boots"
+    [ "$n" -gt 0 ] && prob "the machine was started $n times since the last run ($REFT): powered off or restarted"
+    [ "$k" -gt 0 ] && prob "reinfection: $k sessions ended at :42 or :43 since the last run, the minute of regreat"
+fi
+x=$(journalctl --since "-3h" --no-pager 2>/dev/null | grep -iE 'avahi|cups-browsed' | tail -n 3 | cut -c1-110 | tr '\n' ';')
+[ -n "$x" ] && note "mDNS (avahi, port 5353) in the last 3 hours, the packets to 224.0.0.251 seen by pfSense: $x"
 echo "   -- things that are not ours"
 for f in $UNKNOWN; do [ -e "$f" ] && prob "program not from a package: $f ($(finfo "$f"))"; done
 for u in $(awk -F: '($3==0 || ($3>=1000 && $3<60000)) && $7 !~ /(nologin|false)$/ {print $1}' /etc/passwd); do
