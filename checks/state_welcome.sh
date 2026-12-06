@@ -547,7 +547,7 @@ if [ -n "$PREVLOG" ]; then
     SUL=$(journalctl _COMM=sudo --since "$REFT" --no-pager 2>/dev/null | grep 'COMMAND=')
     n=$(echo "$SUL" | grep -cE ' (mother|aptusr) : ')
     [ "$n" -gt 0 ] && prob "sudo used by mother or aptusr since the last run: $n times"
-    x=$(echo "$SUL" | grep -E ' root : ' | grep -vE 'state_[a-z0-9]+\.sh|incident\.sh|state\.sh' | sed -E 's/.*COMMAND=//' | mask | cut -c1-70 | sort | uniq -c | sort -rn | head -n 3 | awk '{$1=$1; print}' | tr '\n' ';')
+    x=$(echo "$SUL" | grep -E ' root : ' | grep -vE 'state_[a-z0-9]+\.sh|incident\.sh|state\.sh|xdg-user-dir DESKTOP' | sed -E 's/.*COMMAND=//' | mask | cut -c1-70 | sort | uniq -c | sort -rn | head -n 3 | awk '{$1=$1; print}' | tr '\n' ';')
     [ -n "$x" ] && note "sudo started from a root shell since the last run (yours?): $x"
     x=$(find /usr/bin /usr/sbin /usr/local/bin /usr/local/sbin /etc/cron.d /etc/cron.hourly /etc/cron.daily /etc/systemd/system /etc/sudoers.d /root/.ssh /home/*/.ssh -xdev -type f -newermt "$REFT" 2>/dev/null \
         | grep -v '/known_hosts' | while read -r f; do dpkg -S "$f" >/dev/null 2>&1 || printf '%s ' "$f"; done)
