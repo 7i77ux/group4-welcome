@@ -13,8 +13,8 @@
 # A complete read-only check of the machine runs before and after the cleaning (services, ports, TLS, SSH, accounts,
 # integrity of the system programs, Suricata alerts; on welcome also: was customer data read by the attacker?).
 # Run it again later (the next morning after 02:05): every step must say "nothing to do".
-# On welcome and ns1 it also offers the Wazuh agent (logs, file changes and, on welcome, the alerts of Suricata go to
-# the SIEM 10.4.1.5); on the SIEM it offers the pfSense rule that lets the agents of the DMZ reach it (TCP 1514-1515).
+# On welcome and ns1 it also offers the Wazuh agent, with the commands of the Wazuh dashboard (wget, dpkg -i with
+# WAZUH_MANAGER=10.4.1.5, systemctl); on the SIEM it offers the pfSense rule that lets the agents of the DMZ reach it.
 # Same code in state_welcome.sh, state_ns1.sh, state_test.sh, state_test2.sh, state_siem.sh, state_employee.sh:
 # only PROFILE changes.
 # Run it as root on the right VM, for example on welcome:
@@ -144,16 +144,14 @@ unknown_programs() {
         | xargs -0 -r dpkg -S 2>&1 >/dev/null | sed -n 's/.*matching pattern //p' | sort -u \
         | grep -vxF "$(printf '%s\n' $KF)"
 }
-# Wazuh agent (welcome, ns1): official package of the version of the SIEM; its sha256 is the one of the signed index of Wazuh
-SIEM=10.4.1.5; WZV=4.14.11-1; WZH=af1dd6e83350ecdb3e9c26a6467e3cc701766bf5519f63b3f213148dd5e8e89d
+# Wazuh agent (welcome, ns1): official package of the version of the SIEM, as given by the Wazuh dashboard
+SIEM=10.4.1.5; WZV=4.14.11-1
 WZURL=https://packages.wazuh.com/4.x/apt/pool/main/w/wazuh-agent/wazuh-agent_${WZV}_amd64.deb
 OC=/var/ossec/etc/ossec.conf; EVE=/var/log/suricata/eve.json
 wz_ver() { dpkg-query -W -f='${Status}|${Version}\n' wazuh-agent 2>/dev/null | awk -F'|' '$1 ~ / installed$/ {print $2}'; }
 wz_pkg() { dpkg-query -W -f='${Status}\n' wazuh-agent wazuh-manager 2>/dev/null | grep -q ' installed$'; }
 wz_st() { sed -n "s/^status='\([a-z]*\)'.*/\1/p" /var/ossec/var/run/wazuh-agentd.state 2>/dev/null | head -n 1; }
 wz_eve() { grep -qF "<location>$EVE</location>" "$OC" 2>/dev/null; }
-wz_reach() { timeout 5 bash -c "exec 3<>/dev/tcp/$SIEM/$1" 2>/dev/null; }
-eve_alerts() { c=$(grep -c '"event_type":"alert"' "$EVE" 2>/dev/null); echo "${c:-0}"; }
 
 # key indicators, one per line "name=value": the same function before and after gives the comparison table
 counters() {
@@ -1037,92 +1035,41 @@ else
     fi
 fi
 
-# ---------- welcome and ns1: Wazuh agent, so that logs, file changes and (welcome) the alerts of Suricata reach the SIEM
+# ---------- welcome and ns1: Wazuh agent, with the commands of the Wazuh dashboard (Agents > Deploy new agent)
 if [ "$PROFILE" = welcome ] || [ "$PROFILE" = ns1 ]; then
-    if [ "$PROFILE" = welcome ]; then step "Wazuh agent: welcome and its Suricata report to the SIEM ($SIEM)"
-    else step "Wazuh agent: ns1 reports to the SIEM ($SIEM)"; fi
-    WV=$(wz_ver); WS=$(wz_st); WE=yes; [ "$PROFILE" = welcome ] && ! wz_eve && WE=no
-    if [ -n "$WV" ] && [ "$WS" = connected ] && [ "$WE" = yes ]; then
-        res "Wazuh agent" "nothing to do (version $WV, connected to $SIEM$([ "$PROFILE" = welcome ] && echo ', reads the alerts of Suricata'))"
+    step "Wazuh agent: $PROFILE reports to the SIEM ($SIEM)"
+    WV=$(wz_ver); WS=$(wz_st)
+    if [ -n "$WV" ] && [ "$WS" = connected ]; then
+        res "Wazuh agent" "nothing to do (version $WV, connected to $SIEM)"
     else
-        why "the project asks that the IDS and the SIEM exchange their data (practical session of 2026-11-10), and today the SIEM receives nothing. The agent sends to the SIEM the logs of this machine, the changes of its system files (/etc with /etc/crontab, /usr/bin and /usr/sbin, where renicer, resizer and regreat were put) and, on welcome, every alert of Suricata ($EVE). It is the official package of Wazuh $WZV, the version of the SIEM; its sha256 must be the one listed in the signed index of Wazuh. The agent only connects out to the SIEM, TCP 1514 (events) and 1515 (enrolment): it opens no port here."
+        why "the project asks that the IDS and the SIEM exchange their data (practical session of 2026-11-10), and today the SIEM receives nothing from this machine. These are the commands given by the Wazuh dashboard (Agents > Deploy new agent): the official package $WZV, the version of the SIEM, registered with the name of this machine (two agents with the same name are refused). The agent only connects out to the SIEM, TCP 1514 and 1515 (pfSense rules from the DMZ to $SIEM): it opens no port here."
         p "agent installed" "${WV:-no}"
         p "state of the agent" "${WS:-none}"
-        if [ "$PROFILE" = welcome ]; then
-            if [ -f "$EVE" ]; then p "alerts of Suricata ($EVE)" "file present, $(eve_alerts) alerts in it; read by the agent: $WE"
-            else p "alerts of Suricata ($EVE)" "FILE MISSING: is Suricata running? (read by the agent: $WE)"; fi
-        fi
-        R1=no; R2=no; wz_reach 1514 && R1=yes; wz_reach 1515 && R2=yes
-        p "SIEM $SIEM reachable on TCP 1514 / 1515" "$R1 / $R2"
-        if [ "$R1$R2" != yesyes ]; then
-            res "Wazuh agent" "NOT DONE: the SIEM $SIEM is not reachable on TCP 1514-1515 from here. First run state_siem.sh on the SIEM (pfSense rule for the Wazuh agents, offered after its check of pfSense), then this command again"
-        else
-            echo "   Commands:"
-            [ -z "$WV" ] && printf '     %s\n' "curl -o $W/wazuh-agent.deb $WZURL" "sha256sum $W/wazuh-agent.deb   (must be $WZH)" "WAZUH_MANAGER=$SIEM WAZUH_AGENT_NAME=$PROFILE apt-get install -y $W/wazuh-agent.deb"
-            [ "$WE" = no ] && printf '     %s\n' "cp -a $OC $B/; at the end of $OC: <ossec_config><localfile><log_format>json</log_format><location>$EVE</location></localfile></ossec_config>" "/var/ossec/bin/wazuh-logcollector -t   (test of the configuration; if it fails the copy is put back)"
-            printf '     %s\n' "systemctl daemon-reload; systemctl enable wazuh-agent; systemctl restart wazuh-agent"
-            if ask "Install and start the Wazuh agent$([ "$WE" = no ] && echo ', reading the alerts of Suricata')?"; then
-                WOK=yes
-                if [ -z "$WV" ]; then
-                    echo "   [$(T)] # curl -o $W/wazuh-agent.deb $WZURL"
-                    if ! curl -fsS -m 300 -o "$W/wazuh-agent.deb" "$WZURL"; then
-                        WOK=no; res "Wazuh agent" "FAILED: download of the package (name resolution or Internet from here?)"
-                    elif [ "$(sha256sum "$W/wazuh-agent.deb" | cut -d' ' -f1)" != "$WZH" ]; then
-                        WOK=no; res "Wazuh agent" "FAILED: sha256 of the package $(sha256sum "$W/wazuh-agent.deb" | cut -c1-16)... is not the expected one: not installed"
-                    else
-                        echo "   sha256 of the package = the one in the signed index of Wazuh ($(echo "$WZH" | cut -c1-16)...)"
-                        run "WAZUH_MANAGER=$SIEM WAZUH_AGENT_NAME=$PROFILE DEBIAN_FRONTEND=noninteractive apt-get install -y -q $W/wazuh-agent.deb"
-                        [ "$(wz_ver)" = "$WZV" ] || { WOK=no; res "Wazuh agent" "FAILED: package not installed, see above"; }
-                    fi
-                fi
-                if [ "$WOK" = yes ] && [ "$WE" = no ]; then
-                    cp -a "$OC" "$B/$(flat "$OC")"
-                    printf '\n<!-- Group 4, %s: the alerts of Suricata go to the SIEM -->\n<ossec_config>\n  <localfile>\n    <log_format>json</log_format>\n    <location>%s</location>\n  </localfile>\n</ossec_config>\n' "$(date '+%F %T')" "$EVE" >> "$OC"
-                    echo "   [$(T)] # /var/ossec/bin/wazuh-logcollector -t"
-                    if /var/ossec/bin/wazuh-logcollector -t > "$W/out" 2>&1; then
-                        echo "   test of the configuration: OK ($EVE added, copy of the old file in $B)"
-                    else
-                        tail -n 5 "$W/out" | sed 's/^/       /'
-                        cp -a "$B/$(flat "$OC")" "$OC"; WOK=no
-                        res "Wazuh agent" "FAILED: test of the configuration, $OC put back as it was"
-                    fi
-                fi
-                if [ "$WOK" = yes ]; then
-                    run "systemctl daemon-reload; systemctl enable wazuh-agent; systemctl restart wazuh-agent"
-                    echo "   waiting for the agent to connect to the SIEM (up to 60 s)..."
-                    i=0; while [ $i -lt 60 ] && [ "$(wz_st)" != connected ]; do sleep 3; i=$((i + 3)); done
-                    if [ "$(wz_st)" != connected ]; then
-                        grep -E 'ERROR|WARNING' /var/ossec/logs/ossec.log 2>/dev/null | tail -n 5 | cut -c1-150 | sed 's/^/     /'
-                        res "Wazuh agent" "FAILED: installed but not connected after 60 s (state: $(wz_st)); see the lines above"
-                    else
-                        RT="version $(wz_ver), connected to $SIEM"
-                        if [ "$PROFILE" = welcome ] && [ -f "$EVE" ]; then
-                            RT="$RT, reads the alerts of Suricata"
-                            why "a harmless test of the whole chain: the text uid=0(root) is sent from here to the DNS port of ns1 (10.4.2.10); rule 2100498 of ET Open (GPL ATTACK_RESPONSE id check returned root) matches it in any packet, so Suricata writes an alert in $EVE and the agent sends it to the SIEM. ns1 only receives an invalid DNS request and drops it."
-                            if ask "Send the test alert now?"; then
-                                SZ=$(stat -c %s "$EVE")
-                                printf '   [%s] # %s\n' "$(T)" "timeout 5 bash -c 'exec 3<>/dev/tcp/10.4.2.10/53; printf \"uid=0(root)\\n\" >&3; sleep 1'"
-                                timeout 5 bash -c 'exec 3<>/dev/tcp/10.4.2.10/53; printf "uid=0(root)\n" >&3; sleep 1' 2>/dev/null
-                                i=0; n=0
-                                while [ $i -lt 20 ]; do
-                                    n=$(tail -c +$((SZ + 1)) "$EVE" 2>/dev/null | grep -c '"signature_id":2100498')
-                                    [ "${n:-0}" -gt 0 ] && break
-                                    sleep 2; i=$((i + 2))
-                                done
-                                if [ "${n:-0}" -gt 0 ]; then
-                                    RT="$RT; test alert written by Suricata at $(T): on the SIEM 'Suricata: Alert - GPL ATTACK_RESPONSE id check returned root', agent welcome"
-                                else
-                                    note "Suricata did not write the test alert 2100498 in $EVE within 20 s: check that Suricata runs and that the rule is loaded (DOCUMENTATION 10.17)"
-                                fi
-                            fi
-                        fi
-                        grep -F "Analyzing file: '$EVE'" /var/ossec/logs/ossec.log 2>/dev/null | tail -n 1 | cut -c1-150 | sed 's/^/     /'
-                        res "Wazuh agent" "done: $RT"
-                    fi
-                fi
-            else
-                res "Wazuh agent" "skipped (N)"
+        DEB=wazuh-agent_${WZV}_amd64.deb
+        echo "   Commands (the package is downloaded into the work folder of this script, deleted at the end):"
+        [ -z "$WV" ] && printf '     %s\n' "wget $WZURL" "WAZUH_MANAGER='$SIEM' WAZUH_AGENT_NAME='$PROFILE' dpkg -i ./$DEB"
+        printf '     %s\n' "systemctl daemon-reload" "systemctl enable wazuh-agent" "systemctl start wazuh-agent"
+        if ask "Run these commands?"; then
+            WOK=yes
+            if [ -z "$WV" ]; then
+                run "cd $W && wget -q $WZURL && WAZUH_MANAGER='$SIEM' WAZUH_AGENT_NAME='$PROFILE' dpkg -i ./$DEB" || WOK=no
+                [ -n "$(wz_ver)" ] || WOK=no
             fi
+            if [ "$WOK" = no ]; then
+                res "Wazuh agent" "FAILED: package not installed, see above (if dpkg names a missing package: apt-get -f install)"
+            else
+                run "systemctl daemon-reload; systemctl enable wazuh-agent; systemctl start wazuh-agent"
+                echo "   waiting for the agent to connect to the SIEM (up to 60 s)..."
+                i=0; while [ $i -lt 60 ] && [ "$(wz_st)" != connected ]; do sleep 3; i=$((i + 3)); done
+                if [ "$(wz_st)" = connected ]; then
+                    res "Wazuh agent" "done: version $(wz_ver), connected to $SIEM"
+                else
+                    grep -E 'ERROR|WARNING' /var/ossec/logs/ossec.log 2>/dev/null | tail -n 5 | cut -c1-150 | sed 's/^/     /'
+                    res "Wazuh agent" "FAILED: installed but not connected after 60 s (state: $(wz_st)): check the pfSense rules DMZ -> $SIEM TCP 1514 and 1515"
+                fi
+            fi
+        else
+            res "Wazuh agent" "skipped (N)"
         fi
     fi
 fi
