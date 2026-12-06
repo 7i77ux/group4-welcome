@@ -513,6 +513,80 @@ full_check | tee "$W/check_before"
 echo "   Totals before: $(totals "$W/check_before")"
 res "complete check before" "$(totals "$W/check_before")"
 
+# ---------- reinfection since the first cleaning, and things that are not ours (read-only)
+step "reinfection since the first cleaning, and things that are not ours (read-only)"
+: > "$W/problems"; : > "$W/notes"
+prob() { echo "$1" >> "$W/problems"; echo "   PROBLEM: $1"; }
+note() { echo "$1" >> "$W/notes"; echo "   note:    $1"; }
+FIRSTLOG=$(ls -1tr /root/disinfection-*-"$PROFILE".log 2>/dev/null | grep -vxF "$LOG" | head -n 1)
+PREVLOG=$(ls -1t /root/disinfection-*-"$PROFILE".log 2>/dev/null | grep -vxF "$LOG" | head -n 1)
+REFT=
+if [ -n "$PREVLOG" ]; then
+    REFT=$(date -d @"$(stat -c %Y "$PREVLOG")" '+%F %T')
+    echo "   First cleaning of this machine: $(date -d @"$(stat -c %Y "$FIRSTLOG")" '+%F %T'). Last run before this one ended at $REFT:"
+    echo "   the traces of the attack are checked now, the logins, accounts, sudo and new files since $REFT."
+    n=$(files_present); [ "$n" -gt 0 ] && prob "reinfection: $n files of the attack are back ($(for f in $KF; do [ -e "$f" ] && printf '%s ' "$f"; done))"
+    n=$(( $(cnt -E "$KP" /etc/crontab) + $(ucron_hits) + $(cronfiles_hits | grep -c .) )); [ "$n" -gt 0 ] && prob "reinfection: $n cron lines of the attack are back"
+    getent passwd aptusr >/dev/null && prob "reinfection: the account aptusr is back ($(acc aptusr))"
+    getent passwd mother >/dev/null && ! locked mother && prob "reinfection: mother can be used again ($(acc mother))"
+    n=$(walid_hits); [ "$n" -gt 0 ] && prob "reinfection: the attacker key walid@group9.umons is back ($n)"
+    n=$(procs | grep -c .); [ "$n" -gt 0 ] && prob "reinfection: $n programs of the attack are running"
+    case "$PROFILE" in
+        welcome|ns1|test|test2) [ -f "$DEF" ] && ! cmp -s /etc/ssh/sshd_config "$DEF" && prob "reinfection: /etc/ssh/sshd_config is no longer the Debian file ($(sshd_desc))" ;;
+    esac
+    case "$(prl)" in no*) ;; *) prob "SSH lets root log in again ($(prl))" ;; esac
+    JS=$(journalctl -u ssh --since "$REFT" --no-pager 2>/dev/null)
+    n=$(echo "$JS" | grep -c 'Accepted [a-z-]* for mother ')
+    [ "$n" -gt 0 ] && prob "reinfection: mother logged in $n times since the last run (from $(echo "$JS" | grep 'Accepted [a-z-]* for mother ' | grep -oE 'from [0-9a-f.:]+' | sort | uniq -c | awk '{printf "%s %s times; ", $3, $1}'))"
+    n=$(echo "$JS" | grep -cE 'Accepted [a-z-]+ for (aptusr|root) ')
+    [ "$n" -gt 0 ] && prob "logins as aptusr or root since the last run: $n"
+    n=$(echo "$JS" | grep -cE 'mother.*(not allowed|expired|Failed password)|(not allowed|expired|Failed password).*mother')
+    [ "$n" -gt 0 ] && note "$n refused logins of mother since the last run (from $(echo "$JS" | grep -E 'mother' | grep -oE 'from [0-9a-f.:]+|rhost=[0-9a-f.:]+' | sed 's/rhost=/from /' | sort | uniq -c | awk '{printf "%s %s; ", $3, $1}')): someone still tries the password of mother and is refused"
+    x=$(journalctl --since "$REFT" --no-pager 2>/dev/null | grep -oE 'new user: name=[^,]+' | cut -d= -f2 | sort -u | tr '\n' ' ')
+    [ -n "$x" ] && prob "accounts created since the last run: $x"
+    SUL=$(journalctl _COMM=sudo --since "$REFT" --no-pager 2>/dev/null | grep 'COMMAND=')
+    n=$(echo "$SUL" | grep -cE ' (mother|aptusr) : ')
+    [ "$n" -gt 0 ] && prob "sudo used by mother or aptusr since the last run: $n times"
+    x=$(echo "$SUL" | grep -E ' root : ' | grep -vE 'state_[a-z0-9]+\.sh|incident\.sh|state\.sh' | sed -E 's/.*COMMAND=//' | mask | cut -c1-70 | sort | uniq -c | sort -rn | head -n 3 | awk '{$1=$1; print}' | tr '\n' ';')
+    [ -n "$x" ] && note "sudo started from a root shell since the last run (yours?): $x"
+    x=$(find /usr/bin /usr/sbin /usr/local/bin /usr/local/sbin /etc/cron.d /etc/cron.hourly /etc/cron.daily /etc/systemd/system /etc/sudoers.d /root/.ssh /home/*/.ssh -xdev -type f -newermt "$REFT" 2>/dev/null \
+        | grep -v '/known_hosts' | while read -r f; do dpkg -S "$f" >/dev/null 2>&1 || printf '%s ' "$f"; done)
+    [ -n "$x" ] && prob "files added or changed since the last run, not from a package: $x"
+    x=$(find /tmp /var/tmp /dev/shm -xdev -type f -perm -u+x -newermt "$REFT" 2>/dev/null | grep -v '/state_[a-z0-9]*\.sh$' | head -n 10 | tr '\n' ' ')
+    [ -n "$x" ] && prob "programs put in /tmp, /var/tmp or /dev/shm since the last run: $x"
+    [ "$(stat -c %Y /etc/crontab)" -gt "$(stat -c %Y "$PREVLOG")" ] && note "/etc/crontab was changed after the last run (now: $(cnt -E "$KP" /etc/crontab) lines of the attack, $(other_cron | grep -c .) unknown lines)"
+else
+    echo "   No earlier cleaning of this machine: only the things that are not ours are checked."
+fi
+n=$(ss -Htn 2>/dev/null | grep -c '10\.222\.0\.86'); [ "$n" -gt 0 ] && prob "connections to the server of ice: $n"
+echo "   -- things that are not ours"
+for f in $UNKNOWN; do [ -e "$f" ] && prob "program not from a package: $f ($(finfo "$f"))"; done
+for u in $(awk -F: '($3==0 || ($3>=1000 && $3<60000)) && $7 !~ /(nologin|false)$/ {print $1}' /etc/passwd); do
+    case " root user sender receiver mother " in *" $u "*) continue ;; esac
+    [ "$(passwd -S "$u" 2>/dev/null | awk '{print $2}')" = P ] && prob "account that is not ours and can log in: $u ($(acc "$u"))"
+done
+x=$(awk -F: '$3==0 && $1!="root" {print $1}' /etc/passwd | tr '\n' ' '); [ -n "$x" ] && prob "accounts with uid 0 besides root: $x"
+case "$PROFILE" in
+    welcome) OKP="22 25 80 443 587 993 631 5355" ;;
+    ns1)     OKP="22 53 631 5355" ;;
+    test)    OKP="22 25 53 631 5355" ;;
+    test2)   OKP="22 25 631 5355" ;;
+    siem)    OKP="22 443 631 1514 1515 5355 9200 9300 55000" ;;
+    *)       OKP="22 631 5355" ;;
+esac
+for x in $(ss -Htlnp 2>/dev/null | awk '{a=$4; p=a; sub(/.*:/, "", p); h=a; sub(/:[^:]*$/, "", h); if (h !~ /^(127\.|\[::1\]|\[::ffff:127\.)/) {split($6, b, "\""); print p "/" b[2]}}' | sort -u); do
+    case " $OKP " in *" ${x%%/*} "*) ;; *) prob "port ${x%%/*} open on the network, not expected on $PROFILE (program ${x#*/})" ;; esac
+done
+x=$(for pp in /proc/[0-9]*; do e=$(readlink "$pp/exe" 2>/dev/null) || continue; case "$e" in /tmp/*|/var/tmp/*|/dev/shm/*) printf '%s (pid %s) ' "$e" "${pp#/proc/}" ;; esac; done)
+[ -n "$x" ] && prob "programs running from /tmp, /var/tmp or /dev/shm: $x"
+x=$(ps -eo pid=,args= 2>/dev/null | grep -E '^ *[0-9]+ +((/usr)?/bin/)?((sh|bash|dash|python[0-9.]*|perl|expect) +)?(/tmp|/var/tmp|/dev/shm)/' | grep -vE 'state_[a-z0-9]+\.sh' | awk '{$1=$1; print}' | cut -c1-80 | tr '\n' ';')
+[ -n "$x" ] && prob "processes started from /tmp, /var/tmp or /dev/shm: $x"
+n=$(( $(root_keys) - $(cnt 'walid@group9\.umons' /root/.ssh/authorized_keys) )); [ "$n" -gt 0 ] && prob "SSH keys of root besides the attacker key: $n (check that they are ours)"
+for f in /home/*/.ssh/authorized_keys*; do [ -s "$f" ] && note "SSH keys in $f: $(grep -c . "$f") (check that they are ours)"; done
+[ -s /etc/ld.so.preload ] && prob "/etc/ld.so.preload is present (a way to hide programs)"
+x=$(ls /etc/sudoers.d 2>/dev/null | grep -vx README | tr '\n' ' '); [ -n "$x" ] && note "files in /etc/sudoers.d: $x (check that they are ours)"
+[ -s "$W/problems" ] || echo "   no problem found."
+
 # ---------- 2. mother
 step "lock the account mother"
 if ! getent passwd mother >/dev/null; then
@@ -1052,6 +1126,14 @@ if [ "$PROFILE" = siem ]; then
                                 echo
                                 printf '%s\n' "$OUT" | sed 's/^/   | /'
                                 echo
+                                x=$(echo "$OUT" | grep 'web logins OK' | grep -oE 'from [0-9a-f.:]+' | awk '{print $2}' | grep -vE '^10\.4\.1\.' | sort -u | tr '\n' ' ')
+                                [ -n "$x" ] && prob "pfSense: web logins from addresses outside our LAN: $x"
+                                echo "$OUT" | grep -E '^ *user ' | grep -vE '^ *user admin ' | while read -r l; do echo "pfSense: user that is not ours: $l" >> "$W/problems"; done
+                                echo "$OUT" | grep -q 'SSH in the configuration *ENABLED' && prob "pfSense: SSH is enabled"
+                                echo "$OUT" | grep 'authorized_keys files' | grep -qv 'none' && prob "pfSense: authorized_keys files present"
+                                echo "$OUT" | grep 'unusual processes' | grep -q 'see below' && prob "pfSense: unusual processes (see its report)"
+                                n=$(echo "$OUT" | awk -F'  +' '/files different from their package/ {print $NF}' | tr -dc '0-9')
+                                [ "${n:-0}" -gt 1 ] && prob "pfSense: $n files differ from their package (1 is the known base.txz)"
                                 if echo "$OUT" | grep -q '^== End'; then PFOK=yes; res "pfSense check" "done: result above and in $PFR"
                                 else res "pfSense check" "INCOMPLETE after 4 minutes: what arrived is in $PFR"; fi
                                 ;;
@@ -1148,12 +1230,49 @@ if [ "$OP" != root ]; then
     fi
 fi
 
+
+# ---------- short summary at the end
+final_summary() {
+    F=$W/final
+    {
+        echo
+        echo "================ SHORT SUMMARY: $PROFILE, $(date '+%F %T') ================"
+        if [ -n "$REFT" ]; then
+            n=$(grep -c '^reinfection' "$W/problems")
+            if [ "$n" -gt 0 ]; then echo "   Reinfection (traces now, logins since the last run of $REFT): YES, $n signs (the steps above cleaned what you answered y to)"
+            else echo "   Reinfection (traces now, logins since the last run of $REFT): NO"; fi
+        else
+            echo "   Reinfection: not checked (this is the first cleaning of this machine)"
+        fi
+        echo "   Things that are not ours, other problems: $(grep -vc '^reinfection' "$W/problems")"
+        echo "   Steps failed or not done: $(grep -cE 'FAILED|NOT DONE|INCOMPLETE' "$W/results")"
+        echo "   Complete check after the steps: $(totals "$W/check")"
+        if [ -z "$LEFT" ]; then echo "   Traces of the attack now: none"; else echo "   Traces of the attack now:${LEFT#;}"; fi
+        if [ -s "$W/problems" ] || grep -qE 'FAILED|NOT DONE|INCOMPLETE' "$W/results" || grep -q '^   FAIL' "$W/check" || [ -n "$LEFT" ]; then
+            echo "   What went wrong or is to check:"
+            sed 's/^/     - /' "$W/problems"
+            grep -E 'FAILED|NOT DONE|INCOMPLETE' "$W/results" | sed 's/  */ /g; s/^/     - step: /'
+            grep '^   FAIL' "$W/check" | sed 's/  */ /g; s/^ FAIL/     - check FAIL:/'
+            echo "=> SOMETHING TO LOOK AT: the lines above (and the PROBLEM lines in the step 'reinfection')."
+        else
+            echo "=> ALL GOOD: no reinfection, nothing that is not ours, no step failed."
+        fi
+        if [ -s "$W/notes" ] || grep -q '^   WARN' "$W/check"; then
+            echo "   Notes (not problems):"
+            sed 's/^/     - /' "$W/notes"
+            grep '^   WARN' "$W/check" | sed 's/  */ /g; s/^ WARN/     - check WARN:/'
+        fi
+    } > "$F"
+    cat "$F"
+    cat "$F" >> "$SUMF" 2>/dev/null
+}
 # ---------- 12. downloaded scripts
 DL=$(find /tmp /root /home -maxdepth 3 -type f \( -name 'state_*.sh' -o -name state.sh -o -name incident.sh \) ! -path '/root/evidence*' ! -path '/root/fixes-backup-*' ! -path '/root/quarantine-*' ! -path '*/group4-welcome/*' 2>/dev/null | tr '\n' ' ')
-rm -rf "$W"
 if [ -n "$DL" ]; then
     echo
     echo "   Downloaded scripts on this machine: $DL"
     if ask "Delete them (they stay on GitHub)?"; then rm -f $DL && echo "   Deleted."; fi
 fi
+final_summary
+rm -rf "$W"
 echo "== [$(T)] End."
