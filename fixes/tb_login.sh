@@ -126,4 +126,4 @@ done
 echo
 echo "== Then: open Thunderbird, select the Inbox of the account, Get Messages, type the password, tick 'Use Password"
 echo "   Manager'; send a test mail: the copy must go in Sent. Fix what step 1 marked with <-- in Account Settings."
-echo "== End."
+[ -n "$TB_EMBED" ] || echo "== End."
