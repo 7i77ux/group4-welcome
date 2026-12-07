@@ -43,6 +43,7 @@ if [ "${DISINFECT_LOGGED:-}" != 1 ]; then
     echo "script(1) not found: the session is not recorded, only the summary is written."
 fi
 LOG=${DISINFECT_LOG:-none}
+HC=
 
 # ---------- what we know about each machine (checks of 2026-12-02 and 2026-12-04)
 P_HOST=; P_IP=; P_MAC=
@@ -1311,6 +1312,22 @@ echo
 echo "== Complete check: what changed from before to after"
 compare_checks "$W/check_before" "$W/check" | tee "$W/check_changes"
 
+# ---------- health check of the services, the same as checks/check.sh (read-only)
+step "health check of the services (checks/check.sh, read-only): did we break something?"
+CKURL=https://raw.githubusercontent.com/7i77ux/group4-welcome/main/checks/check.sh; CKH=5e5e187f
+: > "$W/health"
+case "$PROFILE" in
+    welcome|ns1|siem|test|test2)
+        if curl -sSf -m 30 -o "$W/check.sh" "$CKURL" && [ "$(sha256sum "$W/check.sh" | cut -c1-8)" = "$CKH" ]; then
+            sh "$W/check.sh" "$PROFILE" | tee "$W/health"
+            HC=$(sed -n 's/^================ SUMMARY: .*: \([0-9]* OK, [0-9]* WARN, [0-9]* FAIL\) .*/\1/p' "$W/health")
+        else
+            HC="not run: checks/check.sh not downloaded, or its fingerprint is not $CKH"
+        fi ;;
+    *) HC="not run: no health check for $PROFILE" ;;
+esac
+echo "   Health check: ${HC:-no summary}"
+
 # summary for the user (no passwords, no content of the attacker's files)
 {
     echo "Disinfection of $PROFILE ($H) on $DATE, run by $OP"
@@ -1362,20 +1379,23 @@ final_summary() {
         echo "   Things that are not ours, other problems: $(grep -vc '^reinfection' "$W/problems")"
         echo "   Steps failed or not done: $(grep -cE 'FAILED|NOT DONE|INCOMPLETE' "$W/results")"
         echo "   Complete check after the steps: $(totals "$W/check")"
+        echo "   Health check of the services (check.sh): ${HC:-not run}"
         if [ -z "$LEFT" ]; then echo "   Traces of the attack now: none"; else echo "   Traces of the attack now:${LEFT#;}"; fi
-        if [ -s "$W/problems" ] || grep -qE 'FAILED|NOT DONE|INCOMPLETE' "$W/results" || grep -q '^   FAIL' "$W/check" || [ -n "$LEFT" ]; then
+        if [ -s "$W/problems" ] || grep -qE 'FAILED|NOT DONE|INCOMPLETE' "$W/results" || grep -q '^   FAIL' "$W/check" || grep -q '^   FAIL' "$W/health" 2>/dev/null || [ -n "$LEFT" ]; then
             echo "   What went wrong or is to check:"
             sed 's/^/     - /' "$W/problems"
             grep -E 'FAILED|NOT DONE|INCOMPLETE' "$W/results" | sed 's/  */ /g; s/^/     - step: /'
             grep '^   FAIL' "$W/check" | sed 's/  */ /g; s/^ FAIL/     - check FAIL:/'
+            grep '^   FAIL' "$W/health" 2>/dev/null | sed 's/  */ /g; s/^ FAIL/     - health FAIL:/'
             echo "=> SOMETHING TO LOOK AT: the lines above (and the PROBLEM lines in the step 'reinfection')."
         else
             echo "=> ALL GOOD: no reinfection, nothing that is not ours, no step failed."
         fi
-        if [ -s "$W/notes" ] || grep -q '^   WARN' "$W/check"; then
+        if [ -s "$W/notes" ] || grep -q '^   WARN' "$W/check" || grep -q '^   WARN' "$W/health" 2>/dev/null; then
             echo "   Notes (not problems):"
             sed 's/^/     - /' "$W/notes"
             grep '^   WARN' "$W/check" | sed 's/  */ /g; s/^ WARN/     - check WARN:/'
+            grep '^   WARN' "$W/health" 2>/dev/null | sed 's/  */ /g; s/^ WARN/     - health WARN:/'
         fi
     } > "$F"
     cat "$F"
