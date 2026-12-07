@@ -10,7 +10,8 @@
 #   5. why a password is accepted or not: default password scheme, auth errors of the day, accounts created that day
 #   6. fix, each step [y/N]: {BLF-CRYPT} in front of the bcrypt hashes without prefix (database), the form back to
 #      {SHA512-CRYPT} like the original one, optional login test of one account, OAuth2 file of Group 7 root:dovecot 640
-#   7. Thunderbird of the user who ran sudo (runs as that user, copy of fixes/tb_login.sh): accounts and their IMAP/SMTP
+#   7. Thunderbird of the user who ran sudo, or of the owners of the Thunderbird profiles in /home when run from a
+#      root shell (runs as that user, copy of fixes/tb_login.sh): accounts and their IMAP/SMTP
 #      servers with wrong values marked; optional test of an address and password on 993 and 587; [y/N] with backup:
 #      the passwords saved for the group4.umons servers deleted, so that Thunderbird asks them again
 # Usage: sudo sh today_welcome.sh [YYYY-MM-DD]
@@ -196,18 +197,20 @@ EOF
 fi
 
 sec "7. Thunderbird of the desktop user: accounts and servers, password test, saved passwords (runs as that user)"
-TU=${SUDO_USER:-$(logname 2>/dev/null)}
-TB=
-if [ -z "$TU" ] || [ "$TU" = root ]; then
-    echo "   no desktop user (run the script with sudo from the terminal of the user): skipped"
+TB=; TUS=
+if [ -n "$SUDO_USER" ] && [ "$SUDO_USER" != root ]; then
+    TUS=$SUDO_USER
 else
-    TH=$(getent passwd "$TU" | cut -d: -f6)
-    TB=$(mktemp /tmp/tb_login.XXXXXX 2>/dev/null) || TB=
+    TUS=$(for f in /home/*/.thunderbird/*/prefs.js /home/*/snap/thunderbird/common/.thunderbird/*/prefs.js; do [ -f "$f" ] && stat -c %U "$f"; done | sort -u | grep -vx root)
 fi
-if [ -n "$TU" ] && [ "$TU" != root ] && [ -z "$TB" ]; then
-    echo "   cannot create a temporary file in /tmp: skipped"
-elif [ -n "$TB" ]; then
-    cat > "$TB" <<'TBEOF'
+if [ -z "$TUS" ]; then
+    echo "   no Thunderbird profile of a desktop user in /home: skipped"
+else
+    TB=$(mktemp /tmp/tb_login.XXXXXX 2>/dev/null) || TB=
+    if [ -z "$TB" ]; then
+        echo "   cannot create a temporary file in /tmp: skipped"
+    else
+        cat > "$TB" <<'TBEOF'
 # --- section 7: copy of fixes/tb_login.sh (generated, do not edit here) ---
 #!/bin/sh
 # Thunderbird on a VM: an account that does not log in ("Temporary authentication failure", the copy is not put in Sent)
@@ -340,10 +343,16 @@ echo "   Manager'; send a test mail: the copy must go in Sent. Fix what step 1 m
 [ -n "$TB_EMBED" ] || echo "== End."
 # --- end of the copy of fixes/tb_login.sh ---
 TBEOF
-    chmod 644 "$TB"
-    runuser -u "$TU" -- env HOME="$TH" TB_EMBED=1 sh "$TB"
-    rm -f "$TB"
+        chmod 644 "$TB"
+        for TU in $TUS; do
+            TH=$(getent passwd "$TU" | cut -d: -f6)
+            echo "   desktop user: $TU (home $TH)"
+            runuser -u "$TU" -- env HOME="$TH" TB_EMBED=1 sh "$TB"
+        done
+        rm -f "$TB"
+    fi
 fi
+
 echo
 echo "== Read: section 3 says how the form stores the password; section 5 says which scheme Dovecot uses for it and"
 echo "   what the auth errors were. A \$2y\$ hash without a {BLF-CRYPT} or {CRYPT} prefix is checked with the default scheme."
