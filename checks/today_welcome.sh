@@ -149,17 +149,18 @@ EOF
             cp -a "$F" "$B/index.php"
             sed -i -E "s/$PAT/$NEWL/" "$F"
             grep -nE "'\{SHA512-CRYPT\}' *\. *crypt\(" "$F" | sed 's/^/     after: /'
-            ok=yes
-            grep -q "'{SHA512-CRYPT}' *\. *crypt(" "$F" || ok=no
+            ok=yes; why=
+            grep -q "'{SHA512-CRYPT}' *\. *crypt(" "$F" || { ok=no; why="$why line not changed;"; }
             if command -v php >/dev/null 2>&1; then
-                php -l "$F" >/dev/null 2>&1 || ok=no
-                h=$(php -r 'echo crypt("test", "$6$rounds=50000$" . bin2hex(random_bytes(8)) . "$");' 2>/dev/null)
-                case "$h" in '$6$rounds=50000$'*) [ ${#h} -ge 100 ] || ok=no ;; *) ok=no ;; esac
+                php -l "$F" >/dev/null 2>&1 || { ok=no; why="$why PHP syntax error;"; }
+                h=$(php -r "\$password = 'Test-1234'; $NEWL echo \$storedPassword;" 2>/dev/null)
+                case "$h" in '{SHA512-CRYPT}$6$rounds=50000$'*) ;; *) ok=no; why="$why the new line does not give {SHA512-CRYPT}\$6\$rounds=50000\$;" ;; esac
+                [ "$ok" = yes ] && { doveadm pw -t "$h" -p 'Test-1234' 2>&1 | grep -q verified || { ok=no; why="$why Dovecot does not verify the test hash;"; }; }
             fi
             c=$(curl -sk -o /dev/null -m 10 -w '%{http_code}' --resolve welcome.group4.umons:443:127.0.0.1 https://welcome.group4.umons/register/)
-            case "$c" in 200|30[0-9]) ;; *) ok=no ;; esac
-            if [ "$ok" = yes ]; then echo "   RESULT: done (PHP syntax and a test \$6\$ hash OK where php exists, /register/ answers $c)"
-            else cp -a "$B/index.php" "$F"; echo "   RESULT: FAILED (/register/ answered ${c:-nothing}): the form was put back as it was"; fi
+            case "$c" in 200|30[0-9]) ;; *) ok=no; why="$why /register/ answered ${c:-nothing};" ;; esac
+            if [ "$ok" = yes ]; then echo "   RESULT: done (PHP syntax OK, a test hash made by the new line verified by Dovecot, /register/ answers $c)"
+            else cp -a "$B/index.php" "$F"; echo "   RESULT: FAILED ($why ): the form was put back as it was"; fi
         else
             echo "   RESULT: skipped (N)"
         fi
