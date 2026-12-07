@@ -65,7 +65,7 @@ ports() { for p in "$@"; do if listening "$p"; then ok "port $p" "listening"; el
 tcp() { timeout 5 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null; }
 age_min() { [ -e "$1" ] && echo $(( ($(date +%s) - $(stat -c %Y "$1")) / 60 )); }
 tls_ok() { grep -q 'Protocol version'; }
-dmask() { sed -E 's/(password[[:space:]]*=[[:space:]]*)[^[:space:]}]+/\1********/Ig; s/(password=)[^[:space:]"]+/\1********/Ig; s/\$(1|2[aby]|5|6|7|y)\$[^[:space:]"]+/[hash]/g'; }
+dmask() { sed -E 's#(://[^:/@[:space:]]+:)[^@[:space:]]+@#\1********@#g; s/((secret|token)[[:space:]]*=[[:space:]]*)[^[:space:]}]+/\1********/Ig; s/(password[[:space:]]*=[[:space:]]*)[^[:space:]}]+/\1********/Ig; s/(password=)[^[:space:]"]+/\1********/Ig; s/\$(1|2[aby]|5|6|7|y)\$[^[:space:]"]+/[hash]/g'; }
 nocom() { awk '{ l=$0; o=""; while (1) { if (c) { p=index(l,"-->"); if (!p) { l=""; break }; l=substr(l,p+3); c=0 }; p=index(l,"<!--"); if (!p) { o=o l; break }; o=o substr(l,1,p-1); l=substr(l,p+4); c=1 }; print o }' "$1" 2>/dev/null; }
 
 # ---------- every Linux VM

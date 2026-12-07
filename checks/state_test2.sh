@@ -1314,7 +1314,7 @@ compare_checks "$W/check_before" "$W/check" | tee "$W/check_changes"
 
 # ---------- health check of the services, the same as checks/check.sh (read-only)
 step "health check of the services (checks/check.sh, read-only): did we break something?"
-CKURL=https://raw.githubusercontent.com/7i77ux/group4-welcome/main/checks/check.sh; CKH=5fca7de0
+CKURL=https://raw.githubusercontent.com/7i77ux/group4-welcome/main/checks/check.sh; CKH=c68b58c4
 : > "$W/health"
 case "$PROFILE" in
     welcome|ns1|siem|test|test2)

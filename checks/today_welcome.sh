@@ -17,7 +17,8 @@ N=$(date -d "$D +1 day" +%F)
 sec() { printf '\n-- %s\n' "$1"; }
 # masking: values after password/secret/token/key, literals in PHP assignments, DSN passwords, password hashes
 mask() {
-    sed -E "s/((pass(word|wd)?|secret|token|api_?key)[^=:>]{0,20}(=>|=|:)[[:space:]]*['\"])[^'\"]*/\1********/Ig" \
+    sed -E 's#(://[^:/@[:space:]]+:)[^@[:space:]]+@#\1********@#g' \
+    | sed -E "s/((pass(word|wd)?|secret|token|api_?key)[^=:>]{0,20}(=>|=|:)[[:space:]]*['\"])[^'\"]*/\1********/Ig" \
     | sed -E "s/^([[:space:]]*[A-Za-z_]*(pass(word)?|secret|token|key)[A-Za-z_]*[[:space:]]*=[[:space:]]*)[^[:space:]'\"\$][^[:space:]]*/\1********/I" \
     | sed -E 's/\$(1|2[aby]|5|6|7|y)\$[^[:space:]"'"'"']+/[hash]/g; s/(password=)[^[:space:];"]+/\1********/Ig'
 }
