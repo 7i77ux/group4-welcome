@@ -3,10 +3,13 @@
 # writes its own report on the Desktop of the user who ran sudo (check-<date>-<machine>.txt) and deletes itself
 # if it was downloaded into /tmp.
 # The same script on every machine: it finds which one it is by its addresses (or give it: welcome ns1 siem test test2).
-#   every Linux VM: failed services, disk, network, DNS, traces of the attack of 2026-12-02 (ice, aptusr, mother, key)
-#   welcome: web, mail (Postfix, Dovecot, MariaDB lookups), TLS on 25/443/587/993, certificate, Suricata, Wazuh agent
-#   ns1:     BIND, our zone, reverse, names of the other groups and of the Internet, Wazuh agent
-#   siem:    Wazuh indexer, manager, dashboard, Filebeat, API, disk, agents connected, alerts (Suricata) received
+#   every Linux VM: failed services, disk, network and addresses, DNS, traces of the attack of 2026-12-02 (ice, aptusr,
+#            mother, key), SSH, password of user still the template one (W1), certificate exceptions of Firefox
+#   welcome: web, mail (Postfix, Dovecot, MariaDB lookups), TLS on 25/443/587/993, certificate, Suricata, Wazuh agent,
+#            customer data (where the mail of root and mother went, refused database logins), automatic blocking
+#   ns1:     BIND, our zone, reverse, names of the other groups and of the Internet, Wazuh agent, automatic blocking
+#   siem:    Wazuh indexer, manager, dashboard, Filebeat, API, disk, agents connected, alerts (Suricata) received,
+#            agent.conf of the agents, automatic blocking (active response, white list, blocks today), pfSense changes
 #   test, test2 (Employee 1 and 2): our services seen as a customer (DNS, HTTPS, port 80 closed, SMTP, IMAPS),
 #            the pages of the providers (Group 7, Group 8)
 # Run it as root:
@@ -61,6 +64,7 @@ ports() { for p in "$@"; do if listening "$p"; then ok "port $p" "listening"; el
 tcp() { timeout 5 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null; }
 age_min() { [ -e "$1" ] && echo $(( ($(date +%s) - $(stat -c %Y "$1")) / 60 )); }
 tls_ok() { grep -q 'Protocol version'; }
+nocom() { awk '{ l=$0; o=""; while (1) { if (c) { p=index(l,"-->"); if (!p) { l=""; break }; l=substr(l,p+3); c=0 }; p=index(l,"<!--"); if (!p) { o=o l; break }; o=o substr(l,1,p-1); l=substr(l,p+4); c=1 }; print o }' "$1" 2>/dev/null; }
 
 # ---------- every Linux VM
 common() {
@@ -83,6 +87,15 @@ common() {
     if [ "$x" = "$PUB" ]; then ok "name welcome.group4.umons" "$x (pfSense)"
     elif [ -n "$x" ]; then warn "name welcome.group4.umons" "$x (expected $PUB)"
     else fail "name welcome.group4.umons" "not resolved"; fi
+    for ifc in $(ip -4 -o addr show 2>/dev/null | awk '$2!="lo" {print $2}' | sort -u); do
+        a=$(ip -4 -o addr show dev "$ifc" 2>/dev/null | awk '{split($4,b,"/"); printf "%s%s ", b[1], (index($0, " dynamic ") ? "(DHCP)" : "")}')
+        case "$M" in
+            welcome|ns1|siem)
+                if echo "$a" | grep -q 'DHCP' || [ "$(echo $a | wc -w)" -gt 1 ]; then warn "addresses of $ifc" "${a}(a server must have only its static address)"
+                else ok "addresses of $ifc" "${a}(static)"; fi ;;
+            *) info "addresses of $ifc" "$a" ;;
+        esac
+    done
 
     sec "traces of the attack of 2026-12-02 (must all be absent)"
     KF="/usr/local/bin/ice.py /usr/local/bin/ice2.py /usr/bin/renicer /usr/bin/resizer /usr/bin/regreat /tmp/ice.py /tmp/ice2.py /tmp/next.py /tmp/poiuytre /tmp/poiuytree /tmp/22_cfg /tmp/.test"
@@ -115,6 +128,83 @@ common() {
         if [ "$x" = no ]; then ok "SSH: root login" "refused"; else fail "SSH: root login" "${x:-?} (must be no)"; fi
         info "SSH: password logins" "$(sshd -T 2>/dev/null | awk '$1=="passwordauthentication" {print $2}')"
     fi
+
+    sec "passwords and certificates"
+    d=$(awk -F: '$1=="user" {print $3}' /etc/shadow 2>/dev/null); T0=$(( $(date -u -d 2026-11-04 +%s) / 86400 ))
+    if [ -n "$d" ] && [ "$d" -gt 0 ] 2>/dev/null; then
+        ds=$(date -u -d "@$((d * 86400))" +%F)
+        if [ "$d" -lt "$T0" ]; then warn "password of user" "last changed on $ds: still the one of the course template (W1)"
+        else ok "password of user" "changed on $ds, after the template"; fi
+    fi
+    for f in /home/*/snap/firefox/common/.mozilla/firefox/*/cert_override.txt /home/*/.mozilla/firefox/*/cert_override.txt; do
+        [ -f "$f" ] || continue
+        h=$(awk 'NF && $1 !~ /^#/ {split($1, a, ":"); print a[1]}' "$f" | sort -u | tr '\n' ' ')
+        [ -n "$h" ] || continue
+        u=$(echo "$f" | cut -d/ -f3)
+        case " $h " in
+            *" welcome.group4.umons "*) warn "Firefox of $u: certificate exceptions" "${h}(our site: import the course CA instead)" ;;
+            *) info "Firefox of $u: certificate exceptions" "$h" ;;
+        esac
+    done
+}
+
+# ---------- welcome: the two open questions on customer data (2026-12-05)
+cust_open() {
+    sec "customer data: where the mail of local programs went, refused database logins (since 2026-11-01)"
+    info "journal kept since" "$(journalctl --no-pager -o short-iso 2>/dev/null | grep -v '^--' | head -n 1 | cut -c1-10)"
+    journalctl --since 2026-11-01 --no-pager -o short-iso 2>/dev/null | grep -E ' postfix/(pickup|local|virtual|smtp|lmtp|pipe|error|bounce|discard)\[' > "$L.pf"
+    awk '
+        $3 ~ /^postfix\/pickup\[/ && / uid=/ { q=$4; sub(/:$/, "", q); u=$0; sub(/.* uid=/, "", u); sub(/ .*/, "", u); U[q]=u; next }
+        / to=</ { q=$4; sub(/:$/, "", q); if (!(q in U)) next
+                  to=$0; sub(/.* to=</, "", to); sub(/>.*/, "", to)
+                  rl="-"; if ($0 ~ / relay=/) { rl=$0; sub(/.* relay=/, "", rl); sub(/,.*/, "", rl) }
+                  st="-"; if ($0 ~ / status=/) { st=$0; sub(/.* status=/, "", st); sub(/ .*/, "", st) }
+                  print U[q] "|" (($3 ~ /^postfix\/smtp\[/) ? "OUT" : "local") "|" to "|" rl "|" st }' "$L.pf" \
+        | sort | uniq -c | awk '{print $2 "|" $1}' > "$L.pd"
+    if [ ! -s "$L.pd" ]; then info "mail sent by local programs" "none in the journal"
+    else
+        for u in $(cut -d'|' -f1 "$L.pd" | sort -u); do
+            nm=$(getent passwd "$u" | cut -d: -f1); [ -n "$nm" ] || nm="(account removed)"
+            nl=$(awk -F'|' -v u="$u" '$1==u && $2=="local" {s+=$6} END {print s+0}' "$L.pd")
+            no=$(awk -F'|' -v u="$u" '$1==u && $2=="OUT" {s+=$6} END {print s+0}' "$L.pd")
+            top=$(awk -F'|' -v u="$u" '$1==u && $2=="local" {c[$3]+=$6} END {for (k in c) print c[k], k}' "$L.pd" | sort -rn | head -n 2 | awk '{printf "%s %s times; ", $2, $1}')
+            outl=$(awk -F'|' -v u="$u" '$1==u && $2=="OUT" {printf "%s via %s %s (%s); ", $3, $4, $5, $6}' "$L.pd" | cut -c1-150)
+            case "$u" in
+                0|999|1001)
+                    if [ "$no" -gt 0 ]; then warn "mail of uid $u $nm" "$nl stayed here; $no SENT OUT: $outl"
+                    else ok "mail of uid $u $nm" "$nl stayed here (to $top), none sent out"; fi ;;
+                *) info "mail of uid $u $nm" "$nl stayed here, $no sent out${outl:+: $outl}" ;;
+            esac
+        done
+    fi
+    { journalctl -u mariadb -u mysql --since 2026-11-01 --no-pager -o short-iso 2>/dev/null; cat /var/log/mysql/error.log 2>/dev/null; } \
+        | sed -nE "s/^([0-9]{4}-[0-9]{2}-[0-9]{2})[T ]([0-9]{2}:[0-9]{2}).*ccess denied for user '([^']*)'@'([^']*)'.*/\1 \2|\3@\4/p" \
+        | awk -F'|' '{c[$2]++; if (!($2 in f) || $1 < f[$2]) f[$2]=$1; if ($1 > l[$2]) l[$2]=$1} END {for (k in c) print k "|" c[k] "|" f[k] "|" l[k]}' | sort > "$L.db"
+    if [ ! -s "$L.db" ]; then ok "refused database logins" "none"
+    else
+        while IFS='|' read -r k c f l; do
+            case "$k" in
+                root@localhost|postfix@localhost|dovecot@localhost|register@localhost|root@127.0.0.1|postfix@127.0.0.1|dovecot@127.0.0.1|register@127.0.0.1)
+                    info "refused database login $k" "$c times, first $f, last $l (one of our accounts: a mistyped or old password?)" ;;
+                *) warn "refused database login $k" "$c times, first $f, last $l (not one of our database accounts)" ;;
+            esac
+        done < "$L.db"
+    fi
+    rm -f "$L.pf" "$L.pd" "$L.db"
+}
+
+# ---------- welcome and ns1: the agent side of the automatic blocking (Wazuh active response, firewall-drop)
+ar_agent() {
+    sec "automatic blocking on this machine (Wazuh active response)"
+    if command -v iptables >/dev/null 2>&1; then ok "iptables (used by firewall-drop)" "$(command -v iptables)"
+    elif [ "$M" = welcome ]; then fail "iptables (used by firewall-drop)" "missing: Wazuh cannot block anyone here (apt install iptables)"
+    else warn "iptables (used by firewall-drop)" "missing: SSH attacks on $M cannot be blocked (apt install iptables)"; fi
+    if pgrep -x wazuh-execd >/dev/null 2>&1; then ok "wazuh-execd (runs the blocks)" "running"; else fail "wazuh-execd (runs the blocks)" "not running"; fi
+    x=$(iptables -S INPUT 2>/dev/null | sed -n 's/^-A INPUT -s \([^ ]*\) -j DROP$/\1/p' | tr '\n' ' ')
+    info "addresses blocked now" "${x:-none}"
+    n=$(grep -h '"command":"add"' /var/ossec/logs/active-responses.log 2>/dev/null | grep -c 'firewall-drop')
+    x=$(grep -h '"command":"add"' /var/ossec/logs/active-responses.log 2>/dev/null | grep 'firewall-drop' | tail -n 1 | grep -oE '^[0-9/]+ [0-9:]+|"srcip":"[^"]+"' | tr '\n' ' ')
+    info "blocks done by firewall-drop" "${n:-0}${x:+, last: $x}"
 }
 
 # ---------- Wazuh agent (welcome, ns1)
@@ -211,6 +301,8 @@ welcome() {
     grep "^$T" "$SL/fast.log" 2>/dev/null | sed -nE 's/.*\[\*\*\] \[[0-9:]+\] (.*) \[\*\*\].*/\1/p' | sort | uniq -c | sort -rn | head -n 3 | sed 's/^ */          /'
 
     agent
+    ar_agent
+    cust_open
 }
 
 # ---------- ns1
@@ -232,6 +324,7 @@ ns1() {
     if [ -n "$x" ]; then ok "Internet names (forwarder)" "deb.debian.org -> $x"; else warn "Internet names (forwarder)" "deb.debian.org not resolved"; fi
     info "serial of the zone" "$(dig +short @127.0.0.1 group4.umons SOA 2>/dev/null | awk '{print $3}')"
     agent
+    ar_agent
 }
 
 # ---------- SIEM
@@ -273,6 +366,64 @@ siem() {
     if [ -n "$x" ]; then ok "Suricata alerts received today" "$x"; else warn "Suricata alerts received today" "none (eve.json of welcome not read yet, or no alert today)"; fi
     x=$(grep -h 'Suricata: Alert' "$AJ" 2>/dev/null | tail -n 1 | sed -nE 's/^\{"timestamp":"([^"]{19})[^"]*".*"description":"Suricata: Alert - ([^"]*)".*/\1 \2/p' | cut -c1-100)
     [ -n "$x" ] && info "last Suricata alert (time of the SIEM)" "$x"
+
+    sec "configuration sent to the agents (agent.conf of the group default)"
+    AG=/var/ossec/etc/shared/default/agent.conf
+    if [ -f "$AG" ]; then
+        if [ -x /var/ossec/bin/verify-agent-conf ]; then
+            x=$(/var/ossec/bin/verify-agent-conf -f "$AG" 2>&1)
+            if echo "$x" | grep -qE 'ERROR|CRITICAL'; then fail "agent.conf syntax" "$(echo "$x" | grep -E 'ERROR|CRITICAL' | head -n 1 | cut -c1-100)"
+            else ok "agent.conf syntax" "valid (verify-agent-conf)"; fi
+        fi
+        if grep -qF '/var/log/suricata/eve.json' "$AG"; then ok "agent.conf: Suricata alerts (eve.json)" "read"; else warn "agent.conf: Suricata alerts (eve.json)" "missing"; fi
+        if grep -q '<log_format>journald</log_format>' "$AG"; then ok "agent.conf: system journal" "read (SSH, sudo, Postfix, Dovecot, BIND)"; else warn "agent.conf: system journal" "not read"; fi
+        grep -qF '/var/log/nginx/mail.log' "$AG" && warn "agent.conf: /var/log/nginx/mail.log" "this file does not exist: remove its block"
+        f=$(sed -n 's/.*<frequency>\([0-9]*\)<\/frequency>.*/\1/p' "$AG" | head -n 1)
+        if [ -n "$f" ]; then if [ "$f" -lt 1800 ]; then warn "agent.conf: full scan of the files" "every $f s: heavy for welcome (3600 suggested)"; else ok "agent.conf: full scan of the files" "every $f s"; fi; fi
+        if grep -qE '/root *, *\.ssh' "$AG"; then warn "agent.conf: file monitoring" "'/root,.ssh' must be '/root/.ssh'"
+        elif grep -qF '/root/.ssh' "$AG"; then ok "agent.conf: file monitoring of /root/.ssh" "present"; fi
+    else
+        warn "agent.conf of the group default" "not found"
+    fi
+
+    sec "automatic blocking (active response, the online mitigation of the project statement)"
+    MO=/var/ossec/etc/ossec.conf
+    AR=$(nocom "$MO" | tr -d '\n\r\t' | sed 's/<active-response>/\n&/g' | sed -n 's/^\(<active-response>.*<\/active-response>\).*/\1/p' | grep '<command>' | grep -v '<disabled> *yes *</disabled>')
+    if [ -z "$AR" ]; then warn "active response" "none configured: attacks are detected, but nothing is blocked"
+    else
+        echo "$AR" | while read -r b; do
+            c=$(echo "$b" | sed -n 's/.*<command> *\([^< ]*\) *<\/command>.*/\1/p')
+            r=$(echo "$b" | sed -n 's/.*<rules_id> *\([^<]*\)<\/rules_id>.*/\1/p')
+            g=$(echo "$b" | sed -n 's/.*<rules_group> *\([^<]*\)<\/rules_group>.*/\1/p')
+            t=$(echo "$b" | sed -n 's/.*<timeout> *\([^<]*\)<\/timeout>.*/\1/p')
+            lo=$(echo "$b" | sed -n 's/.*<location> *\([^<]*\)<\/location>.*/\1/p')
+            ok "active response $c" "on ${lo:-?}, rules ${r:-}${g:+ groups $g}, blocked for ${t:-?} s"
+        done
+    fi
+    WL=$(nocom "$MO" | grep -o '<white_list>[^<]*</white_list>' | sed 's/<[^>]*>//g' | tr '\n' ' ')
+    info "addresses never blocked (white_list)" "${WL:-none}"
+    if [ -n "$AR" ]; then case " $WL " in *" 10.4.2.0/24 "*) ;; *) warn "white_list" "the DMZ 10.4.2.0/24 is missing: pfSense could be blocked when it forwards our own clients" ;; esac; fi
+    x=$(grep -cE '"id":"(601|651)"' "$AJ" 2>/dev/null); y=$(grep -cE '"id":"(602|652)"' "$AJ" 2>/dev/null)
+    info "blocks / unblocks today (rules 651 / 652)" "${x:-0} / ${y:-0}"
+    x=$(grep -hE '"id":"(601|651)"' "$AJ" 2>/dev/null | tail -n 1 | grep -oE '^\{"timestamp":"[^"]{19}|"srcip":"[^"]+"|"name":"(welcome|ns1)"' | sed 's/^{"timestamp":"//' | tr '\n' ' ')
+    [ -n "$x" ] && info "last block (time of the SIEM)" "$x"
+
+    sec "pfSense: changes made from this SIEM (summaries on the Desktop)"
+    PW=
+    for f in "$DESK"/disinfection-*-siem.txt; do
+        [ -f "$f" ] || continue
+        d=$(basename "$f" | sed -nE 's/disinfection-([0-9-]+)_([0-9]{2})([0-9]{2}).*/\1 \2:\3/p')
+        x=$(grep -E '^pfSense: ' "$f" | sed "s/  */ /g; s/^/$d /")
+        [ -n "$x" ] && PW="$PW$x
+"
+    done
+    if [ -z "$(echo "$PW" | grep .)" ]; then info "pfSense changes from this SIEM" "no summary with pfSense steps on $DESK"
+    else
+        echo "$PW" | grep . | cut -c1-140 | sed 's/^/          /'
+        if echo "$PW" | grep -q 'password of admin changed'; then ok "pfSense admin password (W36)" "changed on $(echo "$PW" | grep 'password of admin changed' | tail -n 1 | cut -c1-16)"
+        elif echo "$PW" | grep -q 'password of admin'; then warn "pfSense admin password (W36)" "not changed by our runs ($(echo "$PW" | grep 'password of admin' | tail -n 1 | cut -c18-90)); ignore if changed by hand"
+        fi
+    fi
 }
 
 # ---------- test and test-2 (Employee 1 and 2): our services as a customer sees them

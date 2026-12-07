@@ -1095,7 +1095,7 @@ fi
 # ---------- SIEM only: read-only check of pfSense from here (web configurator, Diagnostics > Command Prompt)
 if [ "$PROFILE" = siem ]; then
     step "SIEM only: read-only check of pfSense (VM 406) from here"
-    PF=https://10.4.1.1; PFH=02ff4f1a; PFS=$W/state_pfsense.sh; J=$W/pf.cookies
+    PF=https://10.4.1.1; PFH=a162cd12; PFS=$W/state_pfsense.sh; J=$W/pf.cookies
     PFURL=https://raw.githubusercontent.com/7i77ux/group4-welcome/main/checks/state_pfsense.sh
     PFXURL=https://raw.githubusercontent.com/7i77ux/group4-welcome/main/checks/pf_fix.php; PFXH=54e9ead7
     why "pfSense cannot resolve Internet names (its own downloads fail), and its console has no copy and paste. This machine downloads checks/state_pfsense.sh, checks its fingerprint, logs in to the web configurator of pfSense as admin, uploads it with Diagnostics > Command Prompt > Upload File, checks the fingerprint again on pfSense, runs it and shows the result; then it offers the fixes one at a time (copy of the configuration, rule against the DMZ, rule for the Wazuh agents of the DMZ, password of admin), each asked first. The check only reads; the password is not shown and not saved."
@@ -1314,7 +1314,7 @@ compare_checks "$W/check_before" "$W/check" | tee "$W/check_changes"
 
 # ---------- health check of the services, the same as checks/check.sh (read-only)
 step "health check of the services (checks/check.sh, read-only): did we break something?"
-CKURL=https://raw.githubusercontent.com/7i77ux/group4-welcome/main/checks/check.sh; CKH=07f0a972
+CKURL=https://raw.githubusercontent.com/7i77ux/group4-welcome/main/checks/check.sh; CKH=e349e1fc
 : > "$W/health"
 case "$PROFILE" in
     welcome|ns1|siem|test|test2)

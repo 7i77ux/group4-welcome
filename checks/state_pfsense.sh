@@ -3,7 +3,7 @@
 # Who logged in to the web configurator, console or SSH and from where; every configuration change kept by pfSense
 # (Config History: time, user and address, description); users, their SSH keys and privileges; SSH on or off;
 # listening ports; processes that do not belong to a firewall; cron; packages; firewall rules and port forwards
-# (server of ice, SSH); files changed in the last 30 days where an intruder would hide something; integrity of the
+# (server of ice, SSH), our rules in the order they apply and the content of the aliases; files changed in the last 30 days where an intruder would hide something; integrity of the
 # installed programs (pkg check). Passwords and hashes are never printed.
 # Run it from the web configurator: Diagnostics > Command Prompt > Execute Shell Command (paste one line):
 #   fetch -qo /tmp/state_pfsense.sh https://raw.githubusercontent.com/7i77ux/group4-welcome/main/checks/state_pfsense.sh && sha256 -q /tmp/state_pfsense.sh && sh /tmp/state_pfsense.sh
@@ -77,6 +77,13 @@ echo "$R" | grep -E '^pass in' | grep 'on vtnet0' | cut -c1-150 | sed 's/^/     
 echo "   port forwards (rdr):"
 pfctl -sn 2>/dev/null | grep -E '^rdr' | cut -c1-150 | sed 's/^/     /'
 p "packets to ice blocked (this log)" "$(grep -c '10\.222\.0\.86' /var/log/filter.log 2>/dev/null)"
+
+echo "-- our rules as loaded in pf, in the order they apply (the first that matches wins)"
+pfctl -sr 2>/dev/null | grep 'USER_RULE' | sed -E 's/ label "id:[0-9]+"//; s/ ridentifier [0-9]+//; s/ flags S\/SA//' | cut -c1-170 | sed 's/^/     /'
+echo "-- aliases (pf tables) and what they contain"
+for t in $(pfctl -sT 2>/dev/null | grep -vE '^(bogons|bogonsv6|virusprot|sshguard|webConfiguratorlockout|snort2c)$'); do
+    printf '     %-26s %s\n' "$t" "$(pfctl -t "$t" -T show 2>/dev/null | head -n 20 | tr -s ' \n' ' ')"
+done
 
 echo "-- files changed in the last 30 days (where an intruder would hide something)"
 find /root /usr/local/www /usr/local/bin /usr/local/sbin /usr/local/etc /boot /etc/rc.d /usr/local/etc/rc.d -xdev -type f -mtime -30 2>/dev/null \
