@@ -1,0 +1,321 @@
+#!/bin/sh
+# READ-ONLY health check of one VM of Group 4: did we break something? It changes nothing on the system; it only
+# writes its own report on the Desktop of the user who ran sudo (check-<date>-<machine>.txt) and deletes itself
+# if it was downloaded into /tmp.
+# The same script on every machine: it finds which one it is by its addresses (or give it: welcome ns1 siem test test2).
+#   every Linux VM: failed services, disk, network, DNS, traces of the attack of 2026-12-02 (ice, aptusr, mother, key)
+#   welcome: web, mail (Postfix, Dovecot, MariaDB lookups), TLS on 25/443/587/993, certificate, Suricata, Wazuh agent
+#   ns1:     BIND, our zone, reverse, names of the other groups and of the Internet, Wazuh agent
+#   siem:    Wazuh indexer, manager, dashboard, Filebeat, API, disk, agents connected, alerts (Suricata) received
+#   test, test2 (Employee 1 and 2): our services seen as a customer (DNS, HTTPS, port 80 closed, SMTP, IMAPS),
+#            the pages of the providers (Group 7, Group 8)
+# Run it as root:
+#   cd /tmp && curl -sSO https://raw.githubusercontent.com/7i77ux/group4-welcome/main/checks/check.sh && sudo sh check.sh
+LC_ALL=C; export LC_ALL
+[ "$(id -u)" = 0 ] || { echo "Run it as root: sudo sh $0"; exit 1; }
+
+SIEM=10.4.1.5; PUB=10.4.255.1
+DATE=$(date +%F_%H%M%S)
+H=$(hostname)
+IPS=$(ip -4 -o addr show 2>/dev/null | awk '$2!="lo" {split($4,a,"/"); print a[1]}')
+MACS=$(ip -br link 2>/dev/null | awk '$1!="lo" {print tolower($3)}')
+has_ip() { echo "$IPS" | grep -qx "$1"; }
+has_mac() { echo "$MACS" | grep -qx "$1"; }
+M=${1:-}
+if [ -z "$M" ]; then
+    if has_ip 10.4.2.11; then M=welcome
+    elif has_ip 10.4.2.10; then M=ns1
+    elif has_mac bc:24:11:08:d2:52 || has_ip 10.4.1.5; then M=siem
+    elif has_mac bc:24:11:60:a5:ef; then M=test
+    elif has_mac bc:24:11:cd:27:c1 || has_ip 10.4.255.20; then M=test2
+    fi
+fi
+case "$M" in
+    welcome|ns1|siem|test|test2) ;;
+    *) echo "Machine not recognised ($H, $(echo $IPS)). Give it: sudo sh $0 welcome|ns1|siem|test|test2"; exit 2 ;;
+esac
+
+U=${SUDO_USER:-}; [ -z "$U" ] || [ "$U" = root ] && U=$(getent passwd 1000 | cut -d: -f1)
+UH=; [ -n "$U" ] && UH=$(getent passwd "$U" | cut -d: -f6)
+DESK=$UH/Desktop; [ -n "$UH" ] && [ -d "$DESK" ] || DESK=${UH:-/root}; [ -d "$DESK" ] || DESK=/root
+OUT=$DESK/check-$DATE-$M.txt
+L=$(mktemp) || exit 1
+
+# ---------- helpers
+ok()   { printf '   OK   %-42s %s\n' "$1" "$2"; echo "OK" >> "$L"; }
+warn() { printf '   WARN %-42s %s\n' "$1" "$2"; printf 'WARN %s: %s\n' "$1" "$2" >> "$L"; }
+fail() { printf '   FAIL %-42s %s\n' "$1" "$2"; printf 'FAIL %s: %s\n' "$1" "$2" >> "$L"; }
+info() { printf '   info %-42s %s\n' "$1" "$2"; }
+sec()  { printf '\n-- %s\n' "$1"; }
+svc() {
+    for s in "$@"; do
+        a=$(systemctl is-active "$s" 2>/dev/null); e=$(systemctl is-enabled "$s" 2>/dev/null)
+        if [ "$a" = active ] && [ "$e" = enabled ]; then ok "service $s" "active, starts at boot"
+        elif [ "$a" = active ]; then warn "service $s" "active but does not start at boot (${e:-?})"
+        else fail "service $s" "${a:-unknown} (at boot: ${e:-?})"; fi
+    done
+}
+listening() { ss -Htln 2>/dev/null | awk '{print $4}' | grep -qE "[:.]$1\$"; }
+net_listen() { ss -Htln 2>/dev/null | awk '{print $4}' | grep -E "[:.]$1\$" | grep -qvE '^(127\.|\[::1\]|\[::ffff:127\.)'; }
+ports() { for p in "$@"; do if listening "$p"; then ok "port $p" "listening"; else fail "port $p" "not listening"; fi; done; }
+tcp() { timeout 5 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null; }
+age_min() { [ -e "$1" ] && echo $(( ($(date +%s) - $(stat -c %Y "$1")) / 60 )); }
+tls_ok() { grep -q 'Protocol version'; }
+
+# ---------- every Linux VM
+common() {
+    sec "system"
+    x=$(systemctl --failed --no-legend --plain 2>/dev/null | awk '{print $1}' | tr '\n' ' ')
+    if [ -z "$x" ]; then ok "failed services" "none"; else fail "failed services" "$x"; fi
+    x=$(df -P / | awk 'NR==2 {sub("%","",$5); print $5}')
+    if [ "$x" -ge 95 ]; then fail "disk /" "$x% used"; elif [ "$x" -ge 85 ]; then warn "disk /" "$x% used"; else ok "disk /" "$x% used"; fi
+    info "memory available" "$(free -m | awk '/^Mem/ {print $7" MB of "$2" MB"}')"
+    x=$(timedatectl show -p NTPSynchronized --value 2>/dev/null)
+    if [ "$x" = yes ]; then ok "clock synchronised (NTP)" "yes, $(date '+%F %T')"
+    else warn "clock synchronised (NTP)" "no, $(date '+%F %T') (known: W28, left as it is)"; fi
+
+    sec "network"
+    GW=$(ip -4 route show default 2>/dev/null | awk '{print $3; exit}')
+    if [ -z "$GW" ]; then fail "default gateway" "none"
+    elif ping -c 1 -W 2 "$GW" >/dev/null 2>&1; then ok "default gateway $GW" "answers"
+    else warn "default gateway $GW" "no answer to ping (it may refuse ping)"; fi
+    x=$(getent ahostsv4 welcome.group4.umons 2>/dev/null | awk '{print $1; exit}')
+    if [ "$x" = "$PUB" ]; then ok "name welcome.group4.umons" "$x (pfSense)"
+    elif [ -n "$x" ]; then warn "name welcome.group4.umons" "$x (expected $PUB)"
+    else fail "name welcome.group4.umons" "not resolved"; fi
+
+    sec "traces of the attack of 2026-12-02 (must all be absent)"
+    KF="/usr/local/bin/ice.py /usr/local/bin/ice2.py /usr/bin/renicer /usr/bin/resizer /usr/bin/regreat /tmp/ice.py /tmp/ice2.py /tmp/next.py /tmp/poiuytre /tmp/poiuytree /tmp/22_cfg /tmp/.test"
+    x=; for f in $KF; do [ -e "$f" ] && x="$x $f"; done
+    if [ -z "$x" ]; then ok "files of the attack" "none"; else fail "files of the attack" "back:$x"; fi
+    KP='/usr/local/bin/ice[^ ]*\.py|/tmp/(ice|next)[^ ]*\.py|/tmp/poiuytre|/usr/bin/(renicer|resizer|regreat)'
+    n=$(cat /etc/crontab /etc/cron.d/* /var/spool/cron/crontabs/* 2>/dev/null | grep -cE "$KP")
+    if [ "$n" -eq 0 ]; then ok "cron lines of the attack" "none"; else fail "cron lines of the attack" "$n"; fi
+    PP='[p]ython3? /usr/local/bin/[i]ce|[p]ython3? /tmp/[i]ce|[p]oiuytre|/usr/bin/[r]enicer|/usr/bin/[r]esizer|/usr/bin/[r]egreat|[s]afeupdate\.umons'
+    n=$(ps -eo args= 2>/dev/null | grep -cE "$PP")
+    if [ "$n" -eq 0 ]; then ok "programs of the attack running" "none"; else fail "programs of the attack running" "$n"; fi
+    if getent passwd aptusr >/dev/null; then fail "account aptusr" "present"; else ok "account aptusr" "absent"; fi
+    if getent passwd mother >/dev/null; then
+        s=$(passwd -S mother 2>/dev/null | awk '{print $2}')
+        if [ "$s" = L ] && ! id -nG mother 2>/dev/null | grep -qw sudo; then ok "account mother" "locked, not in sudo"
+        else fail "account mother" "usable again (passwd -S: ${s:-?}; groups: $(id -nG mother 2>/dev/null))"; fi
+    else ok "account mother" "absent"; fi
+    n=$(cat /root/.ssh/authorized_keys* /home/*/.ssh/authorized_keys* 2>/dev/null | grep -c 'walid@group9')
+    if [ "$n" -eq 0 ]; then ok "attacker key walid@group9.umons" "absent"; else fail "attacker key walid@group9.umons" "present ($n)"; fi
+    if [ -s /etc/ld.so.preload ]; then fail "/etc/ld.so.preload" "present"; else ok "/etc/ld.so.preload" "absent"; fi
+    n=$(ss -Htn 2>/dev/null | grep -c '10\.222\.0\.86'); if [ "$n" -eq 0 ]; then ok "connections to the server of ice" "none"; else fail "connections to the server of ice" "$n"; fi
+    info "members of sudo" "$(getent group sudo | cut -d: -f4)"
+
+    sec "SSH"
+    if ! listening 22; then ok "SSH" "off (nothing on port 22)"
+    else
+        [ -d /run/sshd ] || mkdir -p -m 0755 /run/sshd
+        if sshd -t 2>/dev/null; then ok "SSH configuration" "valid (sshd -t)"; else fail "SSH configuration" "$(sshd -t 2>&1 | head -1)"; fi
+        x=$(sshd -T 2>/dev/null | awk '$1=="permitrootlogin" {print $2}')
+        if [ "$x" = no ]; then ok "SSH: root login" "refused"; else fail "SSH: root login" "${x:-?} (must be no)"; fi
+        info "SSH: password logins" "$(sshd -T 2>/dev/null | awk '$1=="passwordauthentication" {print $2}')"
+    fi
+}
+
+# ---------- Wazuh agent (welcome, ns1)
+agent() {
+    sec "Wazuh agent (to the SIEM $SIEM)"
+    v=$(dpkg-query -W -f='${Status}|${Version}\n' wazuh-agent 2>/dev/null | awk -F'|' '$1 ~ / installed$/ {print $2}')
+    if [ -z "$v" ]; then fail "Wazuh agent" "not installed (state_$M.sh, step 'Wazuh agent')"; return; fi
+    ok "Wazuh agent installed" "version $v"
+    svc wazuh-agent
+    st=$(sed -n "s/^status='\([a-z]*\)'.*/\1/p" /var/ossec/var/run/wazuh-agentd.state 2>/dev/null | head -n 1)
+    ka=$(sed -n "s/^last_keepalive='\([^']*\)'.*/\1/p" /var/ossec/var/run/wazuh-agentd.state 2>/dev/null | head -n 1)
+    if [ "$st" = connected ]; then ok "agent connected" "last keepalive $ka"; else fail "agent connected" "state: ${st:-unknown}"; fi
+    x=$(sed -n 's/.*<address>\([^<]*\)<\/address>.*/\1/p' /var/ossec/etc/ossec.conf 2>/dev/null | head -n 1)
+    if [ "$x" = "$SIEM" ]; then ok "SIEM address in ossec.conf" "$x"; else fail "SIEM address in ossec.conf" "${x:-none} (expected $SIEM)"; fi
+    r1=no; r2=no; tcp "$SIEM" 1514 && r1=yes; tcp "$SIEM" 1515 && r2=yes
+    if [ "$r1$r2" = yesyes ]; then ok "SIEM reachable on TCP 1514 / 1515" "yes / yes"
+    else fail "SIEM reachable on TCP 1514 / 1515" "$r1 / $r2 (pfSense rule DMZ -> $SIEM)"; fi
+    x=$(grep "^$(date +%Y/%m/%d)" /var/ossec/logs/ossec.log 2>/dev/null | grep -E ' (ERROR|CRITICAL):')
+    if [ -z "$x" ]; then ok "errors of the agent today" "none"
+    else warn "errors of the agent today" "$(echo "$x" | grep -c .), last: $(echo "$x" | tail -n 1 | cut -c1-90)"; fi
+    if [ "$M" = welcome ]; then
+        EVE=/var/log/suricata/eve.json
+        if grep -qsF "$EVE" /var/ossec/etc/ossec.conf /var/ossec/etc/shared/agent.conf; then
+            if grep -qF "Analyzing file: '$EVE'" /var/ossec/logs/ossec.log 2>/dev/null; then ok "Suricata alerts to the SIEM" "$EVE read by the agent"
+            else warn "Suricata alerts to the SIEM" "$EVE configured, but the agent has not opened it yet"; fi
+        else warn "Suricata alerts to the SIEM" "$EVE not read yet (agent.conf on the SIEM)"; fi
+    fi
+}
+
+# ---------- welcome
+welcome() {
+    sec "services of welcome"
+    svc nginx postfix dovecot mariadb suricata
+    x=$(systemctl list-units --type=service --all --no-legend --plain 'php*-fpm.service' 2>/dev/null | awk '{print $1}' | head -n 1)
+    if [ -n "$x" ]; then svc "${x%.service}"; else warn "PHP (registration form)" "no php-fpm service"; fi
+    ports 25 80 443 587 993
+    for p in 3306 143 110; do if net_listen "$p"; then fail "port $p" "open on the network (must be closed or local only)"; else ok "port $p" "not on the network"; fi; done
+
+    sec "configurations"
+    if nginx -t >/dev/null 2>&1; then ok "nginx" "valid (nginx -t)"; else fail "nginx" "$(nginx -t 2>&1 | tail -n 1)"; fi
+    x=$(postfix check 2>&1 | head -n 2 | tr '\n' ' '); if [ -z "$x" ]; then ok "postfix" "valid (postfix check)"; else warn "postfix check" "$x"; fi
+    if doveconf -n >/dev/null 2>&1; then ok "dovecot" "valid (doveconf -n)"; else fail "dovecot" "$(doveconf -n 2>&1 | head -n 1)"; fi
+    x=$(postconf -h mynetworks 2>/dev/null); case "$x" in *10.*|*0.0.0.0*|*192.168.*|*172.*) fail "postfix mynetworks" "$x (open relay risk)" ;; *) ok "postfix mynetworks" "${x:-?}" ;; esac
+
+    sec "web"
+    x=$(curl -sk -o /dev/null -m 8 -w '%{http_code}' --resolve welcome.group4.umons:443:127.0.0.1 https://welcome.group4.umons/)
+    if [ "$x" = 200 ]; then ok "page over HTTPS (local)" "200"; else fail "page over HTTPS (local)" "${x:-no answer}"; fi
+    x=$(curl -sk -o /dev/null -m 8 -w '%{http_code}' --resolve welcome.group4.umons:443:127.0.0.1 https://welcome.group4.umons/register/)
+    case "$x" in 200|30[0-9]) ok "registration form /register/" "$x" ;; *) warn "registration form /register/" "${x:-no answer}" ;; esac
+    f=/etc/ssl/group4/group4-fullchain.pem; [ -f "$f" ] || f=/etc/ssl/group4/group4.crt
+    if [ -f "$f" ]; then
+        end=$(openssl x509 -in "$f" -noout -enddate 2>/dev/null | cut -d= -f2); dl=$(( ($(date -d "$end" +%s) - $(date +%s)) / 86400 ))
+        if [ "$dl" -gt 30 ]; then ok "course certificate" "valid until $end ($dl days)"; else warn "course certificate" "expires in $dl days"; fi
+    else fail "course certificate" "not found in /etc/ssl/group4"; fi
+
+    sec "mail"
+    for p in 25 587; do
+        if echo QUIT | timeout 8 openssl s_client -starttls smtp -connect 127.0.0.1:$p -brief 2>&1 | tls_ok; then ok "TLS on $p (STARTTLS)" "handshake OK"
+        else fail "TLS on $p (STARTTLS)" "no TLS handshake"; fi
+    done
+    if echo | timeout 8 openssl s_client -connect 127.0.0.1:993 -brief 2>&1 | tls_ok; then ok "TLS on 993 (IMAPS)" "handshake OK"; else fail "TLS on 993 (IMAPS)" "no TLS handshake"; fi
+    if [ -S /var/spool/postfix/private/auth ]; then ok "Dovecot login socket for Postfix (587)" "present"; else fail "Dovecot login socket for Postfix (587)" "missing: logins on 587 fail"; fi
+    for q in "postmaster@group4.umons mysql:/etc/postfix/mysql-virtual-alias-maps.cf alias" "calogero@group4.umons mysql:/etc/postfix/mysql-virtual-mailbox-maps.cf mailbox"; do
+        set -- $q
+        if [ -f "${2#mysql:}" ]; then
+            x=$(postmap -q "$1" "$2" 2>&1 | head -n 1)
+            if [ -n "$x" ] && ! echo "$x" | grep -qiE 'warning|error|fatal'; then ok "database lookup ($3 $1)" "$x"
+            else fail "database lookup ($3 $1)" "${x:-no answer}: Postfix cannot read MariaDB"; fi
+        else warn "database lookup ($3)" "${2#mysql:} not found"; fi
+    done
+    x=$(postqueue -p 2>/dev/null | tail -n 1)
+    case "$x" in *empty*) ok "mail queue" "empty" ;; *) n=$(echo "$x" | grep -oE '[0-9]+ Request' | grep -oE '[0-9]+'); if [ "${n:-0}" -gt 20 ]; then warn "mail queue" "$x"; else info "mail queue" "${x:-not readable}"; fi ;; esac
+    info "mail in the last 24 h" "delivered here $(journalctl -t postfix/virtual --since -24h --no-pager 2>/dev/null | grep -c 'status=sent'), sent out $(journalctl -t postfix/smtp --since -24h --no-pager 2>/dev/null | grep -c 'status=sent'), refused $(journalctl -t postfix/smtpd --since -24h --no-pager 2>/dev/null | grep -c 'NOQUEUE: reject')"
+    x=$(journalctl --since -24h -p err --no-pager 2>/dev/null | grep -E 'postfix|dovecot|nginx|mariadb|php' | grep -vE 'Connection lost|SSL_accept|lost connection')
+    if [ -z "$x" ]; then ok "errors of the services, 24 h" "none"; else warn "errors of the services, 24 h" "$(echo "$x" | grep -c .), last: $(echo "$x" | tail -n 1 | cut -c1-90)"; fi
+
+    sec "Suricata (IDS)"
+    SL=/var/log/suricata
+    if pgrep -x suricata >/dev/null || pgrep -x Suricata-Main >/dev/null; then ok "Suricata running" "pid $(pgrep -x suricata | head -n 1)"; else fail "Suricata running" "no process"; fi
+    IF=$(awk '/^af-packet:/ {f=1; next} f && /- interface:/ {print $3; exit}' /etc/suricata/suricata.yaml 2>/dev/null)
+    if [ -n "$IF" ] && ip link show "$IF" >/dev/null 2>&1; then ok "watched network card" "$IF"; else fail "watched network card" "${IF:-none} not present on this VM"; fi
+    x=$(grep 'rules successfully loaded' "$SL/suricata.log" 2>/dev/null | tail -n 1 | sed -nE 's/.* ([0-9]+) rules successfully loaded, ([0-9]+) rules failed.*/\1 loaded, \2 failed/p')
+    if [ -n "$x" ]; then ok "rules" "$x"; else warn "rules" "number not found in $SL/suricata.log (rotated?)"; fi
+    x=$(grep 'capture.kernel_packets' "$SL/stats.log" 2>/dev/null | tail -n 2 | awk -F'|' '{gsub(/ /, "", $3); print $3}' | tr '\n' ' ')
+    set -- $x
+    if [ $# -eq 2 ] && [ "$2" -gt "$1" ] 2>/dev/null; then ok "packets captured" "$2 (growing)"
+    elif [ $# -ge 1 ]; then warn "packets captured" "not growing ($x)"; else info "packets captured" "stats.log not found"; fi
+    a=$(age_min "$SL/eve.json")
+    if [ -z "$a" ]; then fail "eve.json (events)" "missing"; elif [ "$a" -le 10 ]; then ok "eve.json (events)" "written $a min ago"; else warn "eve.json (events)" "last written $a min ago"; fi
+    T=$(date +%m/%d/%Y)
+    n=$(grep -c "^$T" "$SL/fast.log" 2>/dev/null); info "alerts today (fast.log)" "${n:-0}"
+    grep "^$T" "$SL/fast.log" 2>/dev/null | sed -nE 's/.*\[\*\*\] \[[0-9:]+\] (.*) \[\*\*\].*/\1/p' | sort | uniq -c | sort -rn | head -n 3 | sed 's/^ */          /'
+
+    agent
+}
+
+# ---------- ns1
+ns1() {
+    sec "DNS (BIND)"
+    svc named
+    ports 53
+    if named-checkconf -z >/dev/null 2>&1; then ok "configuration and zones" "valid (named-checkconf -z)"
+    else fail "configuration and zones" "$(named-checkconf -z 2>&1 | grep -v 'loaded serial' | head -n 1)"; fi
+    x=$(dig +short @127.0.0.1 welcome.group4.umons A 2>/dev/null | head -n 1)
+    if [ "$x" = "$PUB" ]; then ok "welcome.group4.umons" "$x"; else fail "welcome.group4.umons" "${x:-no answer} (expected $PUB)"; fi
+    x=$(dig +short @127.0.0.1 group4.umons MX 2>/dev/null | tr '\n' ' ')
+    case "$x" in *mail.group4.umons.*) ok "MX of group4.umons" "$x" ;; *) fail "MX of group4.umons" "${x:-none}" ;; esac
+    x=$(dig +short @127.0.0.1 -x 10.4.2.11 2>/dev/null | head -n 1)
+    if [ "$x" = mail.group4.umons. ]; then ok "reverse of 10.4.2.11" "$x"; else warn "reverse of 10.4.2.11" "${x:-none}"; fi
+    x=$(dig +short @127.0.0.1 welcome.group7.umons 2>/dev/null | head -n 1)
+    if [ -n "$x" ]; then ok "names of the other groups" "welcome.group7.umons -> $x"; else warn "names of the other groups" "welcome.group7.umons not resolved"; fi
+    x=$(dig +short @127.0.0.1 deb.debian.org 2>/dev/null | tail -n 1)
+    if [ -n "$x" ]; then ok "Internet names (forwarder)" "deb.debian.org -> $x"; else warn "Internet names (forwarder)" "deb.debian.org not resolved"; fi
+    info "serial of the zone" "$(dig +short @127.0.0.1 group4.umons SOA 2>/dev/null | awk '{print $3}')"
+    agent
+}
+
+# ---------- SIEM
+siem() {
+    sec "Wazuh server"
+    svc wazuh-indexer wazuh-manager wazuh-dashboard filebeat
+    ports 443 1514 1515 9200 55000
+    x=$(df -P / | awk 'NR==2 {sub("%","",$5); print $5}')
+    if [ "$x" -ge 90 ]; then fail "disk / (indexer)" "$x% used: above 90% the indexer stops writing"; elif [ "$x" -ge 80 ]; then warn "disk / (indexer)" "$x% used"; else ok "disk / (indexer)" "$x% used"; fi
+    x=$(curl -sk -o /dev/null -m 10 -w '%{http_code}' https://127.0.0.1/)
+    case "$x" in 200|302) ok "dashboard (443)" "answers ($x)" ;; *) fail "dashboard (443)" "${x:-no answer}" ;; esac
+    x=$(curl -sk -o /dev/null -m 10 -w '%{http_code}' https://127.0.0.1:9200/)
+    case "$x" in 200|401) ok "indexer (9200)" "answers ($x, login required)" ;; *) fail "indexer (9200)" "${x:-no answer}" ;; esac
+    x=$(curl -sk -o /dev/null -m 10 -w '%{http_code}' https://127.0.0.1:55000/)
+    case "$x" in 200|401) ok "API (55000)" "answers ($x, login required)" ;; *) fail "API (55000)" "${x:-no answer}" ;; esac
+    if command -v filebeat >/dev/null 2>&1; then
+        x=$(filebeat test output 2>&1)
+        if echo "$x" | grep -q 'talk to server... OK'; then ok "Filebeat -> indexer" "talk to server OK"
+        else fail "Filebeat -> indexer" "$(echo "$x" | grep -iE 'error|fail' | head -n 1 | cut -c1-90)"; fi
+    fi
+    x=$(grep "^$(date +%Y/%m/%d)" /var/ossec/logs/ossec.log 2>/dev/null | grep -E ' (ERROR|CRITICAL):')
+    if [ -z "$x" ]; then ok "errors of the manager today" "none"
+    else warn "errors of the manager today" "$(echo "$x" | grep -c .), last: $(echo "$x" | tail -n 1 | cut -c1-90)"; fi
+    if listening 22; then warn "SSH on the SIEM" "port 22 open (it was turned off on 2026-12-05)"; else ok "SSH on the SIEM" "off"; fi
+
+    sec "agents and alerts"
+    AC=$(/var/ossec/bin/agent_control -l 2>/dev/null)
+    for a in welcome ns1; do
+        x=$(echo "$AC" | awk -F', ' -v n="Name: $a" 'index($0, n",") {print $NF}' | head -n 1)
+        case "$x" in Active) ok "agent $a" "Active" ;; '') fail "agent $a" "not registered" ;; *) fail "agent $a" "$x" ;; esac
+    done
+    x=$(echo "$AC" | grep -E '^ +ID:' | grep -vE 'Name: (welcome|ns1),|ID: 000' | sed 's/^ *//' | tr '\n' ';')
+    [ -n "$x" ] && warn "other agents" "$x"
+    AJ=/var/ossec/logs/alerts/alerts.json
+    a=$(age_min "$AJ"); info "alerts.json" "last written ${a:-?} min ago, $(grep -c . "$AJ" 2>/dev/null) alerts today"
+    x=$(grep -oE '"agent":\{"id":"[0-9]+","name":"[^"]+"' "$AJ" 2>/dev/null | sed -E 's/.*"name":"//; s/"$//' | sort | uniq -c | awk '{printf "%s %s; ", $2, $1}')
+    info "alerts today by machine" "${x:-none}"
+    x=$(grep -h 'Suricata: Alert' "$AJ" 2>/dev/null | grep -oE '"agent":\{"id":"[0-9]+","name":"[^"]+"' | sed -E 's/.*"name":"//; s/"$//' | sort | uniq -c | awk '{printf "%s %s; ", $2, $1}')
+    if [ -n "$x" ]; then ok "Suricata alerts received today" "$x"; else warn "Suricata alerts received today" "none (eve.json of welcome not read yet, or no alert today)"; fi
+    x=$(grep -h 'Suricata: Alert' "$AJ" 2>/dev/null | tail -n 1 | sed -nE 's/^\{"timestamp":"([^"]{19})[^"]*".*"description":"Suricata: Alert - ([^"]*)".*/\1 \2/p' | cut -c1-100)
+    [ -n "$x" ] && info "last Suricata alert (time of the SIEM)" "$x"
+}
+
+# ---------- test and test-2 (Employee 1 and 2): our services as a customer sees them
+client() {
+    sec "our services seen by a customer"
+    x=$(curl -s -o /dev/null -m 10 -w '%{http_code}' https://welcome.group4.umons/)
+    if [ "$x" = 200 ]; then ok "page https://welcome.group4.umons" "200, certificate trusted"
+    else
+        y=$(curl -sk -o /dev/null -m 10 -w '%{http_code}' https://welcome.group4.umons/)
+        if [ "$y" = 200 ]; then warn "page https://welcome.group4.umons" "200, but the course CA is not trusted by this system"
+        else fail "page https://welcome.group4.umons" "${y:-no answer}"; fi
+    fi
+    x=$(curl -s -o /dev/null -m 5 -w '%{http_code}' http://welcome.group4.umons/)
+    if [ "$x" = 000 ]; then ok "port 80 from here" "no answer (HTTPS only, as decided)"; else warn "port 80 from here" "answers ($x)"; fi
+    x=$(timeout 8 bash -c 'exec 3<>/dev/tcp/mail.group4.umons/25; head -n 1 <&3' 2>/dev/null | tr -d '\r')
+    case "$x" in 220*) ok "SMTP 25 (mail between providers)" "$x" ;; *) fail "SMTP 25 (mail between providers)" "${x:-no answer}" ;; esac
+    if echo QUIT | timeout 8 openssl s_client -starttls smtp -connect mail.group4.umons:587 -servername mail.group4.umons -brief 2>&1 | tls_ok; then ok "SMTP 587 with TLS (sending)" "handshake OK"
+    else fail "SMTP 587 with TLS (sending)" "no TLS handshake"; fi
+    if echo | timeout 8 openssl s_client -connect mail.group4.umons:993 -servername mail.group4.umons -brief 2>&1 | tls_ok; then ok "IMAPS 993 (reading)" "handshake OK"
+    else fail "IMAPS 993 (reading)" "no TLS handshake"; fi
+
+    sec "our providers"
+    for g in group7 group8; do
+        x=$(curl -sk -o /dev/null -m 8 -w '%{http_code}' "https://welcome.$g.umons/"); [ "$x" = 000 ] && x=$(curl -s -o /dev/null -m 8 -w '%{http_code}' "http://welcome.$g.umons/")
+        case "$x" in 2*|3*) ok "page of $g" "answers ($x)" ;; *) warn "page of $g" "${x:-no answer}" ;; esac
+    done
+    if [ "$M" = test2 ]; then
+        if systemctl is-active avahi-daemon >/dev/null 2>&1; then warn "avahi-daemon (mDNS, port 5353)" "running on a VM outside the firewall: it can be turned off"
+        else ok "avahi-daemon (mDNS, port 5353)" "off"; fi
+    fi
+}
+
+main() {
+    echo "== CHECK of $M ($H, $(echo $IPS)) - $(date '+%F %T') - read-only"
+    common
+    case "$M" in welcome) welcome ;; ns1) ns1 ;; siem) siem ;; test|test2) client ;; esac
+    nOK=$(grep -c '^OK' "$L"); nW=$(grep -c '^WARN' "$L"); nF=$(grep -c '^FAIL' "$L")
+    echo
+    echo "================ SUMMARY: $M, $(date '+%F %T'): $nOK OK, $nW WARN, $nF FAIL ================"
+    if [ "$nF" -eq 0 ]; then echo "=> NOTHING BROKEN (no FAIL)."
+    else echo "=> SOMETHING IS BROKEN:"; grep '^FAIL' "$L" | sed 's/^FAIL /     - /'; fi
+    if [ "$nW" -gt 0 ]; then echo "   To look at (WARN):"; grep '^WARN' "$L" | sed 's/^WARN /     - /'; fi
+    echo "   Report: $OUT"
+}
+main 2>&1 | tee "$OUT"
+[ "$DESK" != /root ] && chown "$U" "$OUT" 2>/dev/null
+rm -f "$L"
+case "$0" in /tmp/*|check.sh|./check.sh) [ "$(pwd)" = /tmp ] || [ "${0#/tmp/}" != "$0" ] && rm -f "$0" ;; esac
