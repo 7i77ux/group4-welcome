@@ -237,7 +237,10 @@ dove_cfg() {
     echo "   accounts: password format, creation, logins since 2026-11-24 (IMAP 993, refused, sending with login 587):"
     mariadb -N -B -D mailserver -e "SELECT email, active, IFNULL(created, '-'), CASE WHEN password LIKE '{SHA512-CRYPT}\$6\$rounds=%' THEN 'SHA512 form-1' WHEN password LIKE '{SHA512-CRYPT}%' THEN 'SHA512 admin' WHEN password LIKE '\$2y\$%' OR password LIKE '\$2b\$%' THEN 'bcrypt form-2' WHEN password = '!' OR password = '' OR password IS NULL THEN 'no password' ELSE 'other' END FROM virtual_users ORDER BY created" > "$L.acc" 2>/dev/null
     J=$(journalctl --since 2026-11-24 --no-pager -o short-iso 2>/dev/null)
-    echo "$J" | grep -E 'imap-login: Login: user=<' | sed -E 's/^([0-9-]+T[0-9:]{5}).*Login: user=<([^>]+)>.*/\2 \1/' > "$L.ok"
+    # an IMAP session of an account exists only after a successful login: "imap(<account>)<...>: Logged out|Disconnected"
+    # (the same in Dovecot 2.3 and 2.4, whose login line changed), plus the login line of 2.3 ("Login: user=<...>")
+    { echo "$J" | grep -E ' imap\([^)]+@[^)]+\)' | grep -E ': (Logged out|Disconnected)' | sed -E 's/^([0-9-]+T[0-9:]{5}).* imap\(([^)]+)\).*/\2 \1/'
+      echo "$J" | grep -E 'imap-login: Login: user=<' | sed -E 's/^([0-9-]+T[0-9:]{5}).*Login: user=<([^>]+)>.*/\2 \1/'; } | sort -k2 > "$L.ok"
     echo "$J" | grep -E 'auth failed' | grep -oE 'user=<[^>]+>' | sed -E 's/user=<(.*)>/\1/' > "$L.ko"
     echo "$J" | grep -oE 'sasl_username=[^ ,]+' | cut -d= -f2 > "$L.sm"
     printf '          %-30s %-6s %-19s %-14s %-7s %-7s %-6s %s\n' account active created format IMAP-OK refused 587-OK "last IMAP login"
@@ -246,10 +249,10 @@ dove_cfg() {
         printf '          %-30s %-6s %-19s %-14s %-7s %-7s %-6s %s\n' "$e" "$a" "$c" "$f" "$(grep -c "^$e " "$L.ok")" "$(grep -cxF "$e" "$L.ko")" "$(grep -cxF "$e" "$L.sm")" "$(grep "^$e " "$L.ok" | tail -n 1 | cut -d' ' -f2 | tr T ' ')"
     done < "$L.acc"
     nb=$(awk -F'\t' '$4=="bcrypt form-2"' "$L.acc" | grep -c .); nbok=0
-    for e in $(awk -F'\t' '$4=="bcrypt form-2" {print $1}' "$L.acc"); do grep -q "^$e " "$L.ok" && nbok=$((nbok + 1)); done
+    for e in $(awk -F'\t' '$4=="bcrypt form-2" {print $1}' "$L.acc"); do { grep -q "^$e " "$L.ok" || grep -qxF "$e" "$L.sm"; } && nbok=$((nbok + 1)); done
     if [ "$nb" -gt 0 ]; then
-        if [ "$nbok" -gt 0 ]; then ok "accounts with bcrypt passwords (form-2)" "$nbok of $nb logged in at least once: the format works"
-        else warn "accounts with bcrypt passwords (form-2)" "none of the $nb ever logged in: test one with 'sudo doveadm auth test <address>'"; fi
+        if [ "$nbok" -gt 0 ]; then ok "accounts with bcrypt passwords (form-2)" "$nbok of $nb logged in at least once (IMAP or sending with login): the format works"
+        else warn "accounts with bcrypt passwords (form-2)" "none of the $nb ever logged in (IMAP or 587): test one with 'sudo doveadm auth test <address>'"; fi
     fi
     rm -f "$L.dc" "$L.dce" "$L.mod" "$L.acc" "$L.ok" "$L.ko" "$L.sm"
 }
