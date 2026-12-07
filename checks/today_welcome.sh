@@ -1,12 +1,15 @@
 #!/bin/sh
-# welcome only, READ-ONLY: what was done on a day (default today) to the registration form, the login of the mail
-# (Dovecot, Postfix), the web server and the accounts, by whom, and why the accounts of the new form do not log in.
+# welcome only. Sections 1-5 READ-ONLY: what was done on a day (default today) to the registration form, the login of
+# the mail (Dovecot, Postfix), the web server and the accounts, by whom, and why the accounts of the new form do not log in.
+# Section 6 FIXES that: it asks [y/N] before each change, backs up first, checks after.
 # Secrets are masked: passwords, client secrets, tokens and password hashes are never printed.
 #   1. who was on the machine: logins (console, desktop, SSH), root shells, every sudo command of the day
 #   2. files changed that day in /var/www/welcome, /etc/dovecot, /etc/postfix, /etc/nginx, /etc/php, /etc/group4-mail
 #   3. the registration form: how it hashes the password, how it talks to the database, what it calls (OAuth, mail, files)
 #   4. the OAuth2 login added to Dovecot (Group 7): its files, the order of the password checks
 #   5. why a password is accepted or not: default password scheme, auth errors of the day, accounts created that day
+#   6. fix, each step [y/N]: {BLF-CRYPT} in front of the bcrypt hashes without prefix (database), the form back to
+#      {SHA512-CRYPT} like the original one, optional login test of one account, OAuth2 file of Group 7 root:dovecot 640
 # Usage: sudo sh today_welcome.sh [YYYY-MM-DD]
 #   cd /tmp && curl -sSO https://raw.githubusercontent.com/7i77ux/group4-welcome/main/checks/today_welcome.sh && sudo sh today_welcome.sh
 LC_ALL=C; export LC_ALL
@@ -81,7 +84,114 @@ echo "   authentication messages of Dovecot on $D (newest last):"
 journalctl -u dovecot --since "$D" --until "$N" --no-pager -o short-iso 2>/dev/null \
     | grep -iE 'auth|sql\(|oauth|passdb|password|scheme|crypt' | grep -vE 'Login: user=|Logged in' \
     | sed -E 's/^[0-9-]+T([0-9:]{8})[^ ]* [^ ]+ /\1 /' | show | tail -n 30
+
+sec "6. fix: bcrypt hashes without a scheme prefix (asks before each change; Enter = no)"
+echo "   Why: since 2026-12-07 the form stores password_hash() = \$2y\$... with no prefix; Dovecot checks it as PLAIN"
+echo "   (default scheme), compares the typed password with the text \$2y\$... and refuses; then the OAuth2 check of"
+echo "   Group 7 fails too and the client gets 'temporary failure'."
+echo "   6.1: the hashes already saved are bcrypt (\$2y\$): without the password they cannot become SHA512, so they get"
+echo "   the label of their real format, {BLF-CRYPT}. 6.2: new registrations go back to {SHA512-CRYPT}, like the original form."
+ask() { printf '   >> %s [y/N] ' "$1"; read -r a || a=; case "$a" in y|Y|yes|s|S|si) return 0 ;; esac; return 1; }
+db() { mariadb -N -B -D mailserver -e "$1"; }
+B=/root/fixes-backup-$(date +%F_%H%M%S)-bcrypt
+bk() { mkdir -p "$B" && chmod 700 "$B"; }
+F=$R/index.php
+OX=/etc/dovecot/dovecot-oauth2.conf.ext
+go=yes
+if [ "$(hostname)" != welcome ] && ! ip -4 -o addr show 2>/dev/null | grep -q ' 10\.4\.2\.11/'; then
+    ask "This does not look like welcome. Go on with the fix anyway?" || go=no
+fi
+case " $(doveadm pw -l 2>/dev/null) " in *" BLF-CRYPT "*) ;; *) echo "   BLF-CRYPT not supported by this Dovecot"; go=no ;; esac
+if [ "$go" = no ]; then
+    echo "   RESULT: section 6 skipped, nothing changed"
+else
+    echo "   6.1 database"
+    if ! db "SELECT 1" >/dev/null 2>&1; then
+        echo "   RESULT: MariaDB does not answer to root (sudo mariadb): skipped"
+    else
+        LIST=$(db "SELECT email FROM virtual_users WHERE password LIKE '\$2y\$%' OR password LIKE '\$2b\$%' ORDER BY email")
+        if [ -z "$LIST" ]; then
+            echo "   RESULT: nothing to do (every hash has its prefix)"
+        else
+            echo "$LIST" | sed 's/^/     /'
+            echo "   Command: UPDATE virtual_users SET password = CONCAT('{BLF-CRYPT}', password) WHERE password LIKE '\$2y\$%' OR password LIKE '\$2b\$%'"
+            if ask "Add the {BLF-CRYPT} prefix to these $(echo "$LIST" | grep -c .) accounts?"; then
+                bk || exit 1
+                ( umask 077; db "SELECT email, password FROM virtual_users" > "$B/virtual_users-email-password.tsv" )
+                echo "   backup of the table (email and hash, root only): $B/virtual_users-email-password.tsv"
+                db "UPDATE virtual_users SET password = CONCAT('{BLF-CRYPT}', password) WHERE password LIKE '\$2y\$%' OR password LIKE '\$2b\$%'"
+                n=$(db "SELECT COUNT(*) FROM virtual_users WHERE password LIKE '{BLF-CRYPT}\$2%'"); m=$(db "SELECT COUNT(*) FROM virtual_users WHERE password LIKE '\$2%'")
+                echo "   RESULT: $n accounts with {BLF-CRYPT}, $m left without prefix"
+                echo "   way back: mariadb -D mailserver -e \"UPDATE virtual_users SET password = SUBSTRING(password, 12) WHERE password LIKE '{BLF-CRYPT}%'\""
+            else
+                echo "   RESULT: skipped (N)"
+            fi
+        fi
+    fi
+
+    echo "   6.2 the registration form: $F"
+    PAT='\$storedPassword *= *(.\{BLF-CRYPT\}. *\. *)?password_hash\(\$password, *PASSWORD_[A-Z]+\);'
+    NEWL=$(cat <<'EOF'
+$storedPassword = '{SHA512-CRYPT}' . crypt($password, '$6$rounds=50000$' . bin2hex(random_bytes(8)) . '$');
+EOF
+)
+    if [ ! -f "$F" ]; then
+        echo "   RESULT: $F not found, skipped"
+    elif grep -q "'{SHA512-CRYPT}' *\. *crypt(" "$F"; then
+        echo "   RESULT: nothing to do (the form already stores {SHA512-CRYPT}, the format of the original form)"
+    elif grep -qE "$PAT" "$F"; then
+        grep -nE '\$storedPassword *=.*password_hash' "$F" | sed 's/^/     now:  /'
+        echo "   Why: the original form (2026-11-24, NOTES 8) stored {SHA512-CRYPT}\$6\$rounds=50000\$<16 hex>, like every other"
+        echo "   account; the version of 2026-12-07 changed it to bcrypt without prefix. Back to the original format:"
+        echo "   New line: $NEWL"
+        if ask "Change this line of the form (copy first in $B)?"; then
+            bk || exit 1
+            cp -a "$F" "$B/index.php"
+            sed -i -E "s/$PAT/$NEWL/" "$F"
+            grep -nE "'\{SHA512-CRYPT\}' *\. *crypt\(" "$F" | sed 's/^/     after: /'
+            ok=yes
+            grep -q "'{SHA512-CRYPT}' *\. *crypt(" "$F" || ok=no
+            if command -v php >/dev/null 2>&1; then
+                php -l "$F" >/dev/null 2>&1 || ok=no
+                h=$(php -r 'echo crypt("test", "$6$rounds=50000$" . bin2hex(random_bytes(8)) . "$");' 2>/dev/null)
+                case "$h" in '$6$rounds=50000$'*) [ ${#h} -ge 100 ] || ok=no ;; *) ok=no ;; esac
+            fi
+            c=$(curl -sk -o /dev/null -m 10 -w '%{http_code}' --resolve welcome.group4.umons:443:127.0.0.1 https://welcome.group4.umons/register/)
+            case "$c" in 200|30[0-9]) ;; *) ok=no ;; esac
+            if [ "$ok" = yes ]; then echo "   RESULT: done (PHP syntax and a test \$6\$ hash OK where php exists, /register/ answers $c)"
+            else cp -a "$B/index.php" "$F"; echo "   RESULT: FAILED (/register/ answered ${c:-nothing}): the form was put back as it was"; fi
+        else
+            echo "   RESULT: skipped (N)"
+        fi
+    else
+        echo "   RESULT: the line \$storedPassword = password_hash(...) was not found: change it by hand to"
+        echo "     $NEWL"
+    fi
+
+    echo "   6.3 test one account (optional)"
+    if ask "Test the login of one account now (you type the address and its password, not shown)?"; then
+        printf '   >> address: '; read -r e || e=
+        [ -n "$e" ] && doveadm auth test "$e" 2>&1 | grep -E 'auth succeeded|auth failed|internal|Error' | sed 's/^/     /'
+        echo "   expected: passdb: <address> auth succeeded"
+    fi
+
+    echo "   6.4 OAuth2 file of Group 7 (it holds the client secret)"
+    if [ -f "$OX" ]; then
+        echo "   now: $(stat -c '%U:%G %a' "$OX") $OX; debug: $(grep -E '^[[:space:]]*debug' "$OX" | tr -s ' ' | head -n 1)"
+        if [ "$(stat -c %a "$OX")" != 640 ] || [ "$(stat -c %G "$OX")" != dovecot ]; then
+            echo "   Why: only root and Dovecot must read the client secret (like 99-group7-oauth2.conf)."
+            if ask "Set it to root:dovecot 640?"; then chown root:dovecot "$OX" && chmod 640 "$OX" && echo "   RESULT: done ($(stat -c '%U:%G %a' "$OX"))"; else echo "   RESULT: skipped (N)"; fi
+        else
+            echo "   RESULT: nothing to do (root:dovecot 640)"
+        fi
+        echo "   Note for Fabio: 'debug = yes' can write the details of every OAuth2 request in the log; set it to no when the tests are over."
+    else
+        echo "   $OX not found"
+    fi
+    [ -d "$B" ] && echo "   backups of this run: $B"
+fi
 echo
 echo "== Read: section 3 says how the form stores the password; section 5 says which scheme Dovecot uses for it and"
 echo "   what the auth errors were. A \$2y\$ hash without a {BLF-CRYPT} or {CRYPT} prefix is checked with the default scheme."
+echo "   Section 6 says what was changed (RESULT lines); run the script again: 6.1 and 6.2 must say 'nothing to do'."
 echo "== End."
