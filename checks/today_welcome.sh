@@ -5,7 +5,8 @@
 # so http:// works and nothing (pages, registration form, passwords) is served in clear text.
 #   1. state: nginx sites listening on 80, what http://.../register/ and https:// answer on welcome
 #   2. [y/N], copy first in /root/fixes-backup-<date>-http80: the port-80 site becomes only "return 301 https://...";
-#      nginx -t, reload, check of 80 (301 to https) and 443 (200); put back as it was if a check fails
+#      nginx -t, reload, check of 80 (301 to https, waiting up to 10 s for the reload) and 443 (200); put back as it was
+#      if a check fails, with the server blocks nginx really loads (nginx -T) to see who answers on 80
 #   3. printed: the pfSense port forward 80 -> 10.4.2.11 to add by hand, and the check from test-2
 # (The previous content of this script, the day report and the bcrypt and Thunderbird fixes, is in the git history
 #  before this commit; the Thunderbird fix is also fixes/tb_login.sh.)
@@ -23,9 +24,12 @@ P80='^[^#]*listen[[:space:]]+([^;[:space:]]*:)?80([[:space:];]|$)'
 P443='^[^#]*listen[[:space:]]+([^;[:space:]]*:)?443([[:space:];]|$)'
 r80() { curl -s -o /dev/null -m 5 -w '%{http_code} %{redirect_url}' -H 'Host: welcome.group4.umons' http://127.0.0.1/register/ 2>/dev/null; }
 r443() { curl -sk -o /dev/null -m 10 -w '%{http_code}' --resolve welcome.group4.umons:443:127.0.0.1 https://welcome.group4.umons/ 2>/dev/null; }
+# every server block nginx really loads (nginx -T): file, listen, server_name, return
+ngsum() { nginx -T 2>/dev/null | awk '/^# configuration file /{f=$4; sub(/:$/,"",f)} /^[[:space:]]*(listen|server_name|return)[[:space:]]/{l=$0; sub(/^[[:space:]]+/,"",l); print "     " f ": " l}' | cut -c1-150; }
 L80=$(grep -lsE "$P80" "$NGE"/* /etc/nginx/conf.d/*.conf 2>/dev/null)
 n80=$(printf '%s\n' "$L80" | grep -c .)
 echo "   nginx sites on port 80: $(echo ${L80:-none}); on welcome now: http://.../register/ -> $(r80); https -> $(r443)"
+echo "   server blocks loaded by nginx (nginx -T):"; ngsum
 if ! command -v nginx >/dev/null 2>&1; then
     echo "   RESULT: nginx not found, skipped"
 elif [ "$n80" -gt 1 ]; then
@@ -61,15 +65,19 @@ EOF
         if ! nginx -t >/dev/null 2>&1; then
             put_back; echo "   RESULT: FAILED (nginx -t refused the new file): put back as it was, nginx not reloaded"
         else
-            systemctl reload nginx; a=$(r80); b=$(r443)
+            systemctl reload nginx
+            # the reload is asynchronous: wait up to 10 s for the new workers
+            i=0; while [ $i -lt 10 ]; do sleep 1; a=$(r80); [ "$a" = "301 https://welcome.group4.umons/register/" ] && break; i=$((i+1)); done
+            b=$(r443)
             case "$a" in "301 https://welcome.group4.umons/register/") ok=yes ;; *) ok=no ;; esac
             case "$b" in 200|30[0-9]) ;; *) ok=no ;; esac
             if [ "$ok" = yes ]; then
                 echo "   RESULT: done (http://.../register/ -> $a; https -> $b). Backup in $B8"
                 echo "   way back: cp -a $B8/$(basename "$TF") $TF && nginx -t && systemctl reload nginx"
             else
+                echo "   server blocks loaded by nginx with the new file (who answers on 80):"; ngsum
                 put_back; nginx -t >/dev/null 2>&1 && systemctl reload nginx
-                echo "   RESULT: FAILED (http -> ${a:-nothing}, https -> ${b:-nothing}): put back as it was and reloaded"
+                echo "   RESULT: FAILED (http -> ${a:-nothing}, https -> ${b:-nothing}, after $i s): put back as it was and reloaded"
             fi
         fi
     else
