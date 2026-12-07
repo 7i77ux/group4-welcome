@@ -152,7 +152,7 @@ OC=/var/ossec/etc/ossec.conf; EVE=/var/log/suricata/eve.json
 wz_ver() { dpkg-query -W -f='${Status}|${Version}\n' wazuh-agent 2>/dev/null | awk -F'|' '$1 ~ / installed$/ {print $2}'; }
 wz_pkg() { dpkg-query -W -f='${Status}\n' wazuh-agent wazuh-manager 2>/dev/null | grep -q ' installed$'; }
 wz_st() { sed -n "s/^status='\([a-z]*\)'.*/\1/p" /var/ossec/var/run/wazuh-agentd.state 2>/dev/null | head -n 1; }
-wz_eve() { grep -qF "<location>$EVE</location>" "$OC" 2>/dev/null; }
+wz_eve() { grep -qsF "<location>$EVE</location>" "$OC" /var/ossec/etc/shared/agent.conf; }   # local, or sent by the SIEM (agent.conf)
 
 # key indicators, one per line "name=value": the same function before and after gives the comparison table
 counters() {
@@ -1314,12 +1314,12 @@ compare_checks "$W/check_before" "$W/check" | tee "$W/check_changes"
 
 # ---------- health check of the services, the same as checks/check.sh (read-only)
 step "health check of the services (checks/check.sh, read-only): did we break something?"
-CKURL=https://raw.githubusercontent.com/7i77ux/group4-welcome/main/checks/check.sh; CKH=5e5e187f
+CKURL=https://raw.githubusercontent.com/7i77ux/group4-welcome/main/checks/check.sh; CKH=07f0a972
 : > "$W/health"
 case "$PROFILE" in
     welcome|ns1|siem|test|test2)
         if curl -sSf -m 30 -o "$W/check.sh" "$CKURL" && [ "$(sha256sum "$W/check.sh" | cut -c1-8)" = "$CKH" ]; then
-            sh "$W/check.sh" "$PROFILE" | tee "$W/health"
+            sh "$W/check.sh" "$PROFILE" < /dev/null | tee "$W/health"
             HC=$(sed -n 's/^================ SUMMARY: .*: \([0-9]* OK, [0-9]* WARN, [0-9]* FAIL\) .*/\1/p' "$W/health")
         else
             HC="not run: checks/check.sh not downloaded, or its fingerprint is not $CKH"

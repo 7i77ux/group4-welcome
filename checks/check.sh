@@ -196,8 +196,10 @@ welcome() {
     if pgrep -x suricata >/dev/null || pgrep -x Suricata-Main >/dev/null; then ok "Suricata running" "pid $(pgrep -x suricata | head -n 1)"; else fail "Suricata running" "no process"; fi
     IF=$(awk '/^af-packet:/ {f=1; next} f && /- interface:/ {print $3; exit}' /etc/suricata/suricata.yaml 2>/dev/null)
     if [ -n "$IF" ] && ip link show "$IF" >/dev/null 2>&1; then ok "watched network card" "$IF"; else fail "watched network card" "${IF:-none} not present on this VM"; fi
-    x=$(grep 'rules successfully loaded' "$SL/suricata.log" 2>/dev/null | tail -n 1 | sed -nE 's/.* ([0-9]+) rules successfully loaded, ([0-9]+) rules failed.*/\1 loaded, \2 failed/p')
-    if [ -n "$x" ]; then ok "rules" "$x"; else warn "rules" "number not found in $SL/suricata.log (rotated?)"; fi
+    F=$(ls -1t "$SL"/suricata.log* 2>/dev/null | tr '\n' ' '); x=
+    [ -n "$F" ] && x=$(zcat -f $F < /dev/null 2>/dev/null | grep -m 1 'rules successfully loaded' | sed -nE 's/.* ([0-9]+) rules successfully loaded, ([0-9]+) rules failed.*/\1 loaded, \2 failed (last start)/p')
+    if [ -z "$x" ]; then n=$(cat /var/lib/suricata/rules/*.rules 2>/dev/null | grep -cE '^(alert|drop|pass|reject)'); [ "$n" -gt 0 ] && x="$n rules in /var/lib/suricata/rules"; fi
+    if [ -n "$x" ]; then ok "rules" "$x"; else warn "rules" "no rule file found in /var/lib/suricata/rules"; fi
     x=$(grep 'capture.kernel_packets' "$SL/stats.log" 2>/dev/null | tail -n 2 | awk -F'|' '{gsub(/ /, "", $3); print $3}' | tr '\n' ' ')
     set -- $x
     if [ $# -eq 2 ] && [ "$2" -gt "$1" ] 2>/dev/null; then ok "packets captured" "$2 (growing)"
