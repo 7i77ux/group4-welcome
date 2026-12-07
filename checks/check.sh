@@ -6,7 +6,8 @@
 #   every Linux VM: failed services, disk, network and addresses, DNS, traces of the attack of 2026-12-02 (ice, aptusr,
 #            mother, key), SSH, password of user still the template one (W1), certificate exceptions of Firefox
 #   welcome: web, mail (Postfix, Dovecot, MariaDB lookups), TLS on 25/443/587/993, certificate, Suricata, Wazuh agent,
-#            customer data (where the mail of root and mother went, refused database logins), automatic blocking
+#            customer data (where the mail of root and mother went, refused database logins), automatic blocking,
+#            Dovecot (files changed and by whom, backups against now, login settings, logins per password format)
 #   ns1:     BIND, our zone, reverse, names of the other groups and of the Internet, Wazuh agent, automatic blocking
 #   siem:    Wazuh indexer, manager, dashboard, Filebeat, API, disk, agents connected, alerts (Suricata) received,
 #            agent.conf of the agents, automatic blocking (active response, white list, blocks today), pfSense changes
@@ -64,6 +65,7 @@ ports() { for p in "$@"; do if listening "$p"; then ok "port $p" "listening"; el
 tcp() { timeout 5 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null; }
 age_min() { [ -e "$1" ] && echo $(( ($(date +%s) - $(stat -c %Y "$1")) / 60 )); }
 tls_ok() { grep -q 'Protocol version'; }
+dmask() { sed -E 's/(password[[:space:]]*=[[:space:]]*)[^[:space:]}]+/\1********/Ig; s/(password=)[^[:space:]"]+/\1********/Ig; s/\$(1|2[aby]|5|6|7|y)\$[^[:space:]"]+/[hash]/g'; }
 nocom() { awk '{ l=$0; o=""; while (1) { if (c) { p=index(l,"-->"); if (!p) { l=""; break }; l=substr(l,p+3); c=0 }; p=index(l,"<!--"); if (!p) { o=o l; break }; o=o substr(l,1,p-1); l=substr(l,p+4); c=1 }; print o }' "$1" 2>/dev/null; }
 
 # ---------- every Linux VM
@@ -193,6 +195,65 @@ cust_open() {
     rm -f "$L.pf" "$L.pd" "$L.db"
 }
 
+# ---------- welcome: Dovecot, what was changed in its configuration and whether every password format can log in
+dove_cfg() {
+    sec "Dovecot: changes to its configuration, and the login of each password format"
+    if doveconf -n > "$L.dc" 2> "$L.dce"; then ok "Dovecot configuration" "valid (doveconf -n), version $(dovecot --version 2>/dev/null | cut -d' ' -f1)"
+    else fail "Dovecot configuration" "$(head -n 1 "$L.dce" | dmask)"; fi
+    x=$(zcat -f /var/log/apt/history.log* < /dev/null 2>/dev/null | awk '/^Start-Date:/ {d=$2" "$3} /^(Install|Upgrade|Remove|Purge):/ && /dovecot/ {sub(/:.*/, "", $1); print d, $1}' | sort -u | tr '\n' ';')
+    info "apt: dovecot installed or changed" "${x:-not in the apt log}"
+    PK=$(dpkg-query -W -f='${Package}\n' 'dovecot*' 2>/dev/null | tr '\n' ' ')
+    : > "$L.mod"; [ -n "$PK" ] && dpkg --verify $PK 2>/dev/null | awk '{print $NF}' > "$L.mod"
+    echo "   files of /etc/dovecot changed since 2026-11-01, newest first:"
+    find /etc/dovecot -type f -newermt 2026-11-01 2>/dev/null | while read -r f; do printf '%s %s\n' "$(stat -c %Y "$f")" "$f"; done | sort -rn | while read -r t f; do
+        if dpkg -S "$f" >/dev/null 2>&1; then if grep -qxF "$f" "$L.mod"; then o="package file, CHANGED by us"; else o="package file, as installed"; fi
+        else o="not from a package (added by us)"; fi
+        printf '          %s  %-50s %s\n' "$(date -d "@$t" '+%F %H:%M')" "$f" "$o"
+    done
+    echo "   who: sudo commands on Dovecot and on the accounts since 2026-11-01 (date, account, command):"
+    journalctl _COMM=sudo --since 2026-11-01 --no-pager -o short-iso 2>/dev/null | grep 'COMMAND=' \
+        | grep -iE 'dovecot|doveadm|doveconf|virtual_users|mailserver|/register' \
+        | sed -E 's/^([0-9-]+)T([0-9:]{5})[^ ]* [^ ]+ sudo\[[0-9]+\]: *([^ ]+) : .*COMMAND=/\1 \2  \3  /' | dmask | cut -c1-140 | tail -n 20 | sed 's/^/          /'
+    echo "   what: our backup copies against the files now:"
+    for d in /root/dovecot-backup-* /root/fixes-backup-*; do
+        [ -d "$d" ] || continue
+        find "$d" -type f \( -path '*dovecot*' -o -name '*99-group4*' \) 2>/dev/null | while read -r b; do
+            case "$b" in */dovecot-backup-*) cur=/etc/dovecot${b#$d} ;; *) cur=/$(basename "$b" | sed 's#_#/#g') ;; esac
+            [ -f "$cur" ] || cur=$(find /etc/dovecot -name "$(basename "$cur")" 2>/dev/null | head -n 1)
+            if [ -z "$cur" ] || [ ! -f "$cur" ]; then echo "          $b: the file it saved no longer exists"
+            elif cmp -s "$b" "$cur"; then :
+            else
+                echo "          $cur differs from the copy $b ($(date -d "@$(stat -c %Y "$b")" '+%F %H:%M')):"
+                diff "$b" "$cur" 2>/dev/null | grep -E '^[<>]' | dmask | cut -c1-120 | head -n 6 | sed 's/^/              /'
+            fi
+        done
+    done
+    echo "   the login as configured now (doveconf -n, passwords masked):"
+    awk '/^(passdb|userdb)/ {f=1} f {print} f && /^}/ {f=0}' "$L.dc" | dmask | cut -c1-140 | sed 's/^/          /'
+    x=$(grep -iE 'default_pass(word)?_scheme' "$L.dc" | tr -s ' ' | tr '\n' ' ')
+    info "default password scheme" "${x:-not set: rows without a scheme prefix use the Dovecot default}"
+    case " $(doveadm pw -l 2>/dev/null) " in *" BLF-CRYPT "*) ok "bcrypt (BLF-CRYPT) supported by Dovecot" "yes" ;; *) warn "bcrypt (BLF-CRYPT) supported by Dovecot" "not in 'doveadm pw -l'" ;; esac
+
+    echo "   accounts: password format, creation, logins since 2026-11-24 (IMAP 993, refused, sending with login 587):"
+    mariadb -N -B -D mailserver -e "SELECT email, active, IFNULL(created, '-'), CASE WHEN password LIKE '{SHA512-CRYPT}\$6\$rounds=%' THEN 'SHA512 form-1' WHEN password LIKE '{SHA512-CRYPT}%' THEN 'SHA512 admin' WHEN password LIKE '\$2y\$%' OR password LIKE '\$2b\$%' THEN 'bcrypt form-2' WHEN password = '!' OR password = '' OR password IS NULL THEN 'no password' ELSE 'other' END FROM virtual_users ORDER BY created" > "$L.acc" 2>/dev/null
+    J=$(journalctl --since 2026-11-24 --no-pager -o short-iso 2>/dev/null)
+    echo "$J" | grep -E 'imap-login: Login: user=<' | sed -E 's/^([0-9-]+T[0-9:]{5}).*Login: user=<([^>]+)>.*/\2 \1/' > "$L.ok"
+    echo "$J" | grep -E 'auth failed' | grep -oE 'user=<[^>]+>' | sed -E 's/user=<(.*)>/\1/' > "$L.ko"
+    echo "$J" | grep -oE 'sasl_username=[^ ,]+' | cut -d= -f2 > "$L.sm"
+    printf '          %-30s %-6s %-19s %-14s %-7s %-7s %-6s %s\n' account active created format IMAP-OK refused 587-OK "last IMAP login"
+    while IFS="$(printf '\t')" read -r e a c f; do
+        [ -n "$e" ] || continue
+        printf '          %-30s %-6s %-19s %-14s %-7s %-7s %-6s %s\n' "$e" "$a" "$c" "$f" "$(grep -c "^$e " "$L.ok")" "$(grep -cxF "$e" "$L.ko")" "$(grep -cxF "$e" "$L.sm")" "$(grep "^$e " "$L.ok" | tail -n 1 | cut -d' ' -f2 | tr T ' ')"
+    done < "$L.acc"
+    nb=$(awk -F'\t' '$4=="bcrypt form-2"' "$L.acc" | grep -c .); nbok=0
+    for e in $(awk -F'\t' '$4=="bcrypt form-2" {print $1}' "$L.acc"); do grep -q "^$e " "$L.ok" && nbok=$((nbok + 1)); done
+    if [ "$nb" -gt 0 ]; then
+        if [ "$nbok" -gt 0 ]; then ok "accounts with bcrypt passwords (form-2)" "$nbok of $nb logged in at least once: the format works"
+        else warn "accounts with bcrypt passwords (form-2)" "none of the $nb ever logged in: test one with 'sudo doveadm auth test <address>'"; fi
+    fi
+    rm -f "$L.dc" "$L.dce" "$L.mod" "$L.acc" "$L.ok" "$L.ko" "$L.sm"
+}
+
 # ---------- welcome and ns1: the agent side of the automatic blocking (Wazuh active response, firewall-drop)
 ar_agent() {
     sec "automatic blocking on this machine (Wazuh active response)"
@@ -303,6 +364,7 @@ welcome() {
     agent
     ar_agent
     cust_open
+    dove_cfg
 }
 
 # ---------- ns1
