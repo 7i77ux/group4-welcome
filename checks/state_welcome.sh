@@ -69,7 +69,8 @@ conn() {
     echo "dns via ns1: $(getent hosts mail.group4.umons >/dev/null 2>&1 && echo resolves || echo FAILS)"
 }
 # packets seen by Suricata, from the last block of stats.log: "packets drops"
-capt() { awk -F'|' '/^capture.kernel_packets/ {p=$3} /^capture.kernel_drops/ {d=$3} END {gsub(/ /,"",p); gsub(/ /,"",d); print (p==""?0:p), (d==""?0:d)}' "$SL" 2>/dev/null; }
+# (only the last block: Suricata does not write the counters that are 0, so an older block would give old values)
+capt() { awk -F'|' '/^Date:/ {p=""; d=""} /^capture.kernel_packets/ {p=$3} /^capture.kernel_drops/ {d=$3} END {gsub(/ /,"",p); gsub(/ /,"",d); print (p==""?0:p), (d==""?0:d)}' "$SL" 2>/dev/null; }
 
 cat > "$T/want" <<'EOF'
 # Group 4: our own rules for the worm ice (local sid range 1000000-1999999). Written by checks/state_welcome.sh.
